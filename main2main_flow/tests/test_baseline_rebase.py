@@ -347,6 +347,107 @@ def test_baseline_newer_than_main_uses_fresh_mode(tmp_path):
     assert _git(repo, "rev-parse", "HEAD") == c2
 
 
+def _vllm_history(tmp_path: Path) -> tuple[Path, str, str, str]:
+    """A vLLM checkout with three linear commits (oldest → newest)."""
+    repo = tmp_path / "vllm"
+    repo.mkdir()
+    _git(repo, "init", "-b", "main")
+    _git(repo, "config", "user.email", "t@example.com")
+    _git(repo, "config", "user.name", "tester")
+    _git(repo, "config", "core.autocrlf", "false")
+    shas = []
+    for value in ("A", "B", "C"):
+        _write(repo, "vllm/model.py", f"VALUE = {value!r}\n")
+        shas.append(_commit(repo, f"vllm {value}"))
+    return repo, *shas
+
+
+def _pin_sides(tmp_path: Path, base_pin: str, baseline_pin: str,
+               upstream_pin: str) -> tuple[Path, str]:
+    """Ascend repo where the baseline and main each bump the vLLM pin."""
+    repo = _make_repo(tmp_path, {"x.py": "VALUE = 1\n"}, pin=base_pin)
+    _git(repo, "checkout", "baseline")
+    _advance(repo, {"x.py": "VALUE = 2\n", PIN: baseline_pin + "\n"},
+             "baseline adaptation")
+    _git(repo, "checkout", "main")
+    main_sha = _advance(repo, {"other.py": "OTHER = 2\n",
+                               PIN: upstream_pin + "\n"}, "main work")
+    _git(repo, "checkout", "baseline")
+    return repo, main_sha
+
+
+def test_upstream_pin_ahead_uses_fresh_mode(tmp_path):
+    vllm, pin_a, pin_b, pin_c = _vllm_history(tmp_path)
+    repo, main_sha = _pin_sides(tmp_path, pin_a, pin_b, pin_c)
+
+    def boom(_inputs):
+        raise AssertionError("adapter must not run when starting from main")
+
+    result = _run(repo, main_sha, tmp_path, vllm_path=vllm, adapter_call=boom)
+
+    assert result.ok, result.detail
+    assert result.mode == "main_ahead"
+    assert result.use_fresh
+    assert _git(repo, "rev-parse", "HEAD") == main_sha
+    assert result.resolved_pin == pin_c
+    assert not br._rebase_in_progress(repo)
+
+
+def test_equal_pins_use_fresh_mode(tmp_path):
+    vllm, pin_a, pin_b, _pin_c = _vllm_history(tmp_path)
+    repo, main_sha = _pin_sides(tmp_path, pin_a, pin_b, pin_b)
+
+    result = _run(repo, main_sha, tmp_path, vllm_path=vllm)
+
+    assert result.ok, result.detail
+    assert result.mode == "main_ahead"
+    assert result.use_fresh
+    assert _git(repo, "rev-parse", "HEAD") == main_sha
+    assert result.resolved_pin == pin_b
+
+
+def test_upstream_pin_behind_keeps_the_baseline_pin(tmp_path):
+    vllm, pin_a, pin_b, pin_c = _vllm_history(tmp_path)
+    repo, main_sha = _pin_sides(tmp_path, pin_a, pin_c, pin_b)
+
+    result = _run(repo, main_sha, tmp_path, vllm_path=vllm)
+
+    assert result.ok, result.detail
+    assert result.mode == "clean"
+    assert not result.use_fresh
+    assert result.resolved_pin == pin_c
+    assert "inconclusive" in result.detail
+
+
+def test_pins_unknown_to_vllm_checkout_fall_back_to_replay(tmp_path):
+    vllm, _pin_a, _pin_b, _pin_c = _vllm_history(tmp_path)
+    ghost_baseline = "d" * 40
+    ghost_main = "e" * 40
+    repo, main_sha = _pin_sides(tmp_path, "f" * 40, ghost_baseline, ghost_main)
+
+    result = _run(repo, main_sha, tmp_path, vllm_path=vllm)
+
+    assert result.ok, result.detail
+    assert result.mode == "clean"
+    assert not result.use_fresh
+    assert result.resolved_pin == ghost_baseline
+    assert "not in the vLLM checkout" in result.detail
+
+
+def test_main_ahead_opt_out_replays_the_baseline(tmp_path, monkeypatch):
+    vllm, pin_a, pin_b, pin_c = _vllm_history(tmp_path)
+    repo, main_sha = _pin_sides(tmp_path, pin_a, pin_b, pin_c)
+    monkeypatch.setenv("MAIN2MAIN_BASELINE_MAIN_AHEAD", "0")
+
+    result = _run(repo, main_sha, tmp_path, vllm_path=vllm)
+
+    assert result.ok, result.detail
+    assert result.mode == "clean"
+    assert not result.use_fresh
+    assert _git(repo, "rev-parse", "HEAD") != main_sha
+    assert result.resolved_pin == pin_b
+
+
 def test_rebase_prompt_renders_for_new_role():
     from main2main_flow.scripts.agent import opencode_adapter as oa
 

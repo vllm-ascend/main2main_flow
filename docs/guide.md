@@ -135,6 +135,7 @@ SKIP_AI_ANALYSIS=true kickoff \
 | `MAIN2MAIN_PRE_CI_STATICS` | 设为 `1` 恢复每步 pre-CI 的 mypy + CPU-UT（默认 `0`：推迟到最终质量门禁，pre-CI 记为 `skipped`/`deferred`） | `0` |
 | `MAIN2MAIN_GATE_CONFIRM_FULL` | 设为 `0` 跳过"减量修复轮转绿后必须全量确认"的全量轮（跳过即接受未重跑项未验证） | `1` |
 | `MAIN2MAIN_RELEASE_GATE` | 设为 `0` 跳过所有 release-lane 校验（pre-CI/gate 不使用 release worktree；worktree 本身仍会构建） | `1` |
+| `MAIN2MAIN_BASELINE_MAIN_AHEAD` | 设为 `0` 时，当 vllm-ascend main 的 vLLM pin 领先或等于 `main2main_baseline` 的 pin 也仍 replay baseline（默认 `1`：直接 reset 到 upstream main、从 main 的 pin 开始升级，`mode=main_ahead`，pin 相等也算领先；祖先判断在 vLLM 仓库里做，无法判定时回退 replay 并记录原因） | `1` |
 | `MAIN2MAIN_RELEASE_UT_BASELINE` | 设为 `0` 关闭 `release_ut_baseline.json` allowlist——release-lane UT 失败将阻塞 push | `1` |
 | `MAIN2MAIN_RELEASE_TEST_CASES` | 空白分隔的 e2e node 列表，覆盖 gate 的 release-tag smoke 测试集（默认取 `test_policy.json` 的 `release_smoke` 键；设为空则整体禁用 smoke） | policy |
 | `MAIN2MAIN_EXTENDED_E2E` | 设为 `0` 把 gate 主 e2e 退回旧版 23 例回归集（默认 `1` 跑 32 例扩展集 + own-diff 分诊，见 Step 3c+） | `1` |

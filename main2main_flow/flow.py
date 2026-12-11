@@ -1424,13 +1424,18 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
         (``=0``).  The outcome this replaces is the silent one: run #323
         aborted a conflicting rebase, fell back to main's 2026-11-24 pin and
         spent 5h28m planning 21 steps over 11 days.
+
+        The vLLM checkout is passed along so an upstream pin at or ahead of
+        the baseline's starts the run from main (``mode=main_ahead``) instead
+        of replaying a range main already covers.
         """
         upstream_sha = os.getenv("MAIN2MAIN_BASELINE_REBASE_SHA", "").strip()
         if not upstream_sha:
             return
         ts_print(f"\n[init] baseline rebase onto {upstream_sha[:12]}")
         result = rebase_baseline(self.state.vllm_ascend_path,
-                                 upstream_sha=upstream_sha)
+                                 upstream_sha=upstream_sha,
+                                 vllm_path=self.state.vllm_path)
         self.state.baseline_rebase = result.to_dict()
         if not result.ok:
             raise RuntimeError(

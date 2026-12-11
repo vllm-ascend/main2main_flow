@@ -288,6 +288,14 @@ spent 5h28m on 21 steps and shipped one commit.  A conflict is now a first
 class outcome:
 
 - clean replay → `mode=clean` (no adapter call; the common case);
+- upstream main already pins a vLLM commit **at or ahead of** the baseline's
+  (identical pins included) → `mode=main_ahead`, fresh mode: the branch is
+  reset to upstream main and the run starts from main's pin, because replaying
+  the baseline only re-opens a range main already covers.  The ancestry test
+  runs in the **vLLM** checkout — the pins are vLLM SHAs and are not objects of
+  the vllm-ascend repository — and an inconclusive comparison (pin commit
+  missing, pin file empty) falls back to the replay with the reason recorded.
+  `MAIN2MAIN_BASELINE_MAIN_AHEAD=0` restores the replay;
 - conflict → `adapter-rebase` role (`agents/rebase/SKILL.md`), up to
   `MAIN2MAIN_BASELINE_REBASE_ROUNDS` rounds, each with the conflict patch,
   both side diffs (`merge-base..baseline`, `merge-base..upstream`) and the
@@ -303,7 +311,8 @@ class outcome:
 - failure → `git rebase --abort`; `MAIN2MAIN_BASELINE_STRICT=1` (CI default)
   fails the run with the evidence path, `=0` resets to upstream and continues
   in fresh mode (loud warning).  `baseline_ahead` (baseline pin newer than
-  main's) and `fully_upstreamed` (every baseline commit dropped) also continue
+  main's), `main_ahead` (main's pin at or ahead of the baseline's) and
+  `fully_upstreamed` (every baseline commit dropped) also continue
   fresh without being treated as errors.
 
 Evidence lives in `workspace/baseline_rebase/result.json` plus per-round
@@ -361,6 +370,7 @@ upstream CI stays the only test executor — the watcher runs no tests itself.
 | `MAIN2MAIN_BASELINE_REBASE_ROUNDS` | Conflict-resolution rounds for the baseline rebase (default: `3`, fresh session each). |
 | `MAIN2MAIN_BASELINE_STRICT` | `1` fails the run when the baseline rebase cannot be resolved (default in CI); `0` resets the branch to upstream and continues in fresh mode with a warning. |
 | `MAIN2MAIN_BASELINE_REBASE_MAX_MIN` | Wall-clock budget for the baseline rebase adapter rounds in minutes (default: `45`). |
+| `MAIN2MAIN_BASELINE_MAIN_AHEAD` | `0` restores replaying the baseline when upstream main's vLLM pin is at or ahead of the baseline's (default: `1` — the branch is reset to upstream main and the run starts from main's pin, `mode=main_ahead`; identical pins count as ahead). The comparison runs in the vLLM checkout; an inconclusive one falls back to the replay. |
 | `MAIN2MAIN_RELEASE_UT_BASELINE` | `0` disables the `release_ut_baseline.json` allowlist — release-lane UT failures then block (default: `1`). |
 | `MAIN2MAIN_BROKEN_IMPORTS_FULL` | `0` reverts the broken-import check to diff-only (default: `1` — every `from vllm.X` under `vllm_ascend/` is existence-checked, so an upstream deletion on an unchanged file is caught). |
 | `MAIN2MAIN_MYPY_ENV_BASELINE` | `0` disables the `mypy_env_baseline.json` allowlist (default: `1` — `[import-untyped]`/`[import-not-found]` for `acl`, `hixl`, `vllm_ascend.vllm_ascend_C` are reported but never block). |
