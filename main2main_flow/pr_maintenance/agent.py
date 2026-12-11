@@ -221,6 +221,7 @@ def build_fix_prompt(
     evidence: dict,
     round_no: int,
     gate_retry: str = "",
+    coverage_retry: str = "",
     workspace: Path | None = None,
 ) -> str:
     """Build the agent prompt for one CI-fix round.
@@ -237,6 +238,13 @@ def build_fix_prompt(
         "",
         "Rules:",
         "- Fix the root cause of each failure with the smallest correct change.",
+        "- Every failing check in the digest names the vLLM lane it failed on; EACH",
+        "  check must be addressed — fix it, or state in your summary why it cannot",
+        "  be fixed here. Silently leaving one for a later round is a failed round.",
+        "- A target that fails on only one vLLM lane is a version-contract",
+        "  difference: branch with `vllm_version_is(\"<tag>\")` at the call/return",
+        "  site, and make sure the fix changes the behaviour of the lane that",
+        "  failed — a change that only affects the other lane is a no-op here.",
         "- Do not touch .github/ workflows or configuration; when the root cause",
         "  lives there, report it in your summary instead of editing it.",
         "- Do not reformat unrelated code or add unrelated files.",
@@ -254,7 +262,12 @@ def build_fix_prompt(
         ]
     lines += [
         f"- After editing, write {FIX_SUMMARY_FILE} with this schema:",
-        '  {"summary": "...", "files": ["..."], "targets_fixed": ["tests/..."], "notes": "..."}',
+        '  {"summary": "...", "files": ["..."], "targets_fixed": ["tests/..."], "notes": "...",',
+        '   "items": [{"check": "<failing check name>", "lane": "<vllm ref it failed on>",',
+        '              "root_cause": "...", "disposition": "fixed|not-fixable|test-deleted",',
+        '              "note": "..."}]}',
+        "  Write exactly one item per failing check from the digest — the harness",
+        "  checks the summary covers every one of them before verifying.",
         "",
         f"CI-fix round {round_no}.",
         "",
@@ -273,5 +286,17 @@ def build_fix_prompt(
             "The ruff/pre-commit gate rejected the current tree:",
             "",
             gate_retry,
+        ]
+    if coverage_retry:
+        lines += [
+            "",
+            "Your summary did not account for every failing check from the digest:",
+            "",
+            coverage_retry,
+            "",
+            "Diagnose and fix each check listed above now — its evidence is already in",
+            "the workspace. Remember that a fix which only changes another lane's",
+            "behaviour is a no-op for these failures; if a check is genuinely not",
+            "fixable here, say why in its summary item instead of leaving it out.",
         ]
     return "\n".join(lines)

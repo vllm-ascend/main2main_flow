@@ -243,6 +243,30 @@ def test_build_fix_prompt_carries_the_digest_and_round():
     assert "F401 unused import" in gated
 
 
+def test_build_fix_prompt_demands_per_check_lane_coverage():
+    # PR 25714: round 1 fixed only the main-lane failure, so the prompt now
+    # makes per-check coverage and the lane-scoped `vllm_version_is` shape
+    # explicit, and the summary schema carries one item per failing check.
+    prompt = agent.build_fix_prompt({"digest": "## Failing checks to repair"}, 1)
+    assert "vLLM lane" in prompt
+    assert " EACH" in prompt
+    assert "vllm_version_is" in prompt
+    assert '"items"' in prompt
+    assert '"disposition"' in prompt
+    assert "exactly one item per failing check" in prompt
+
+
+def test_build_fix_prompt_names_the_uncovered_checks():
+    prompt = agent.build_fix_prompt(
+        {"digest": "d"},
+        1,
+        coverage_retry="- run-selected-tests (vllm@v0.34.0) / a3-2 card-(part 1-1)",
+    )
+    assert "did not account for every failing check" in prompt
+    assert "- run-selected-tests (vllm@v0.34.0) / a3-2 card-(part 1-1)" in prompt
+    assert "no-op for these failures" in prompt
+
+
 # --- Scan stage ---
 
 
@@ -693,6 +717,22 @@ def test_scan_collects_targets_versions_and_per_target_logs(monkeypatch, tmp_pat
     assert scan["vllm_versions"] == ["v0.34.0"]
     assert scan["precommit_failed"] is True
     assert scan["round"] == 1
+    # The digest opens with the per-lane grouping the coverage discipline is
+    # built on (PR 25714: a round that only fixes one lane ships a no-op).
+    assert "## Failed targets by vLLM lane" in scan["digest"]
+    assert (
+        "- vllm@v0.34.0: 2 target(s): tests/e2e/foo.py::test_bar, tests/ut/test_baz.py"
+        in scan["digest"]
+    )
+    # Machine-readable per-check view for the apply stage's coverage check.
+    checks = {entry["name"]: entry for entry in scan["checks"]}
+    assert set(checks) == {"pre-commit", "310p-2 card-(part 1-1)"}
+    assert checks["pre-commit"] == {"name": "pre-commit", "vllm_ref": "", "targets": []}
+    assert checks["310p-2 card-(part 1-1)"] == {
+        "name": "310p-2 card-(part 1-1)",
+        "vllm_ref": "v0.34.0",
+        "targets": ["tests/e2e/foo.py::test_bar", "tests/ut/test_baz.py"],
+    }
     # Both evidence channels are referenced from the digest.
     assert "full log: evidence/logs/" in scan["digest"]
     assert "per-target log (tests/e2e/foo.py::test_bar)" in scan["digest"]
@@ -722,6 +762,77 @@ def test_scan_records_no_version_when_no_channel_names_one(monkeypatch, tmp_path
 
 
 # --- Apply stage ---
+
+
+def _lane_scan():
+    """The PR 25714 shape: one main-lane check and one release-lane check."""
+    return {
+        "checks": [
+            {
+                "name": "run-selected-tests (vllm@98477bfe) / a2-1 card-(part 7-7)",
+                "vllm_ref": "98477bfe",
+                "targets": ["tests/e2e/a.py::test_a"],
+            },
+            {
+                "name": "run-selected-tests (vllm@v0.34.0) / a2-1 card-(part 4-7)",
+                "vllm_ref": "v0.34.0",
+                "targets": ["tests/e2e/b.py::test_b"],
+            },
+        ]
+    }
+
+
+def test_uncovered_checks_accepts_one_item_per_check():
+    scan = _lane_scan()
+    summary = {
+        "items": [
+            {"check": "run-selected-tests (vllm@98477bfe) / a2-1 card-(part 7-7)", "disposition": "fixed"},
+            {"check": "run-selected-tests (vllm@v0.34.0) / a2-1 card-(part 4-7)", "disposition": "not-fixable"},
+        ]
+    }
+    assert fix._uncovered_checks(scan, summary) == []
+
+
+def test_uncovered_checks_accepts_a_shortened_check_name():
+    scan = _lane_scan()
+    summary = {"items": [{"check": "a2-1 card-(part 4-7)", "disposition": "fixed"}]}
+    # The main-lane check (part 7-7) is still uncovered — the substring
+    # match must not let one item cover every check of the round.
+    assert fix._uncovered_checks(scan, summary) == [
+        "run-selected-tests (vllm@98477bfe) / a2-1 card-(part 7-7)"
+    ]
+
+
+def test_uncovered_checks_flags_the_lane_the_agent_stayed_silent_about():
+    scan = _lane_scan()
+    summary = {
+        "items": [
+            {"check": "run-selected-tests (vllm@98477bfe) / a2-1 card-(part 7-7)", "disposition": "fixed"},
+        ]
+    }
+    assert fix._uncovered_checks(scan, summary) == [
+        "run-selected-tests (vllm@v0.34.0) / a2-1 card-(part 4-7)"
+    ]
+
+
+def test_uncovered_checks_degrades_to_the_legacy_text_match():
+    scan = _lane_scan()
+    summary = {
+        "summary": "fixed the encoder contract and the release warmup",
+        "targets_fixed": ["tests/e2e/a.py::test_a", "tests/e2e/b.py::test_b"],
+    }
+    assert fix._uncovered_checks(scan, summary) == []
+
+
+def test_uncovered_checks_without_any_summary_names_every_check():
+    scan = _lane_scan()
+    assert fix._uncovered_checks(scan, {}) == [entry["name"] for entry in scan["checks"]]
+
+
+def test_uncovered_checks_ignores_a_scan_without_check_details():
+    # Older rounds wrote no `checks` list; coverage is enforced only when the
+    # scan document carries it.
+    assert fix._uncovered_checks({"targets": ["tests/e2e/a.py::test_a"]}, {}) == []
 
 
 def scan_file(tmp_path, **overrides):
@@ -812,6 +923,98 @@ def test_apply_fixes_and_publishes_the_verification_branch(monkeypatch, tmp_path
     assert json.loads(result["test_groups"])[0]["tests"] == "tests/e2e/foo.py::test_bar"
     # The evidence copy never reaches the committed tree.
     assert not (workspace / "evidence").exists()
+
+
+def _apply_harness(monkeypatch, tmp_path, calls):
+    """Common monkeypatching for the apply-stage coverage tests."""
+
+    def fake_agent(prompt, ws, model):
+        result = _AgentResult()
+        result.stdout = '{"type":"assistant"}'
+        calls.append(prompt)
+        return result
+
+    monkeypatch.setattr(fix, "gh_json", lambda args, payload=None: pull())
+    monkeypatch.setattr(fix, "prepare_workspace", lambda ws, payload, ref=None: "")
+    monkeypatch.setattr(fix, "snapshot_ci_config", lambda ws: {})
+    monkeypatch.setattr(fix, "run_agent", fake_agent)
+    monkeypatch.setattr(fix, "drop_ci_changes", lambda ws, snap: [])
+    monkeypatch.setattr(fix, "lint_gate", lambda ws: (True, "ruff ok"))
+    monkeypatch.setattr(fix, "verify_precommit", lambda ws: (True, "ok"))
+    monkeypatch.setattr(fix, "changed_paths", lambda ws: ["feature.py"])
+    monkeypatch.setattr(fix, "commit_changes", lambda ws, message: "newsha")
+    monkeypatch.setattr(fix, "_route_targets", lambda ws, targets: [])
+    monkeypatch.setattr(fix, "_sync_fork_main", lambda ws: "basesha")
+    monkeypatch.setattr(fix, "git", lambda ws, *args, **kwargs: "")
+    monkeypatch.setattr(fix, "git_net", lambda ws, *args, **kwargs: "")
+    monkeypatch.setattr(fix, "FIX_SUMMARY_FILE", tmp_path / "fix-summary.json")
+
+
+def test_apply_runs_one_coverage_retry_for_the_unaccounted_check(monkeypatch, tmp_path):
+    # PR 25714: the round-1 agent fixed only the main-lane failure; the
+    # release-lane check stayed unaccounted for and the verification had to
+    # reject the push. The coverage retry hands exactly that check back.
+    calls = []
+    evidence = scan_file(tmp_path, checks=_lane_scan()["checks"])
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    _apply_harness(monkeypatch, tmp_path, calls)
+    monkeypatch.setattr(
+        fix,
+        "load_fix_summary",
+        lambda: {
+            "items": [
+                {
+                    "check": "run-selected-tests (vllm@98477bfe) / a2-1 card-(part 7-7)",
+                    "disposition": "fixed",
+                }
+            ]
+        },
+    )
+
+    assert fix.apply_stage(7, 1, workspace, evidence) == 0
+
+    assert len(calls) == 2
+    assert "did not account for every failing check" in calls[1]
+    assert "- run-selected-tests (vllm@v0.34.0) / a2-1 card-(part 4-7)" in calls[1]
+    assert (evidence / "agent-trace-r1-coverage.jsonl").exists()
+
+
+def test_apply_skips_the_coverage_retry_when_the_summary_covers_every_check(
+    monkeypatch, tmp_path
+):
+    calls = []
+    evidence = scan_file(tmp_path, checks=_lane_scan()["checks"])
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    _apply_harness(monkeypatch, tmp_path, calls)
+    monkeypatch.setattr(
+        fix,
+        "load_fix_summary",
+        lambda: {
+            "items": [
+                {"check": "run-selected-tests (vllm@98477bfe) / a2-1 card-(part 7-7)", "disposition": "fixed"},
+                {"check": "run-selected-tests (vllm@v0.34.0) / a2-1 card-(part 4-7)", "disposition": "fixed"},
+            ]
+        },
+    )
+
+    assert fix.apply_stage(7, 1, workspace, evidence) == 0
+    assert len(calls) == 1
+    assert not (evidence / "agent-trace-r1-coverage.jsonl").exists()
+
+
+def test_apply_coverage_retry_can_be_disabled(monkeypatch, tmp_path):
+    calls = []
+    evidence = scan_file(tmp_path, checks=_lane_scan()["checks"])
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    _apply_harness(monkeypatch, tmp_path, calls)
+    monkeypatch.setattr(fix, "load_fix_summary", lambda: {})
+    monkeypatch.setenv("MAIN2MAIN_FIX_COVERAGE_CHECK", "0")
+
+    assert fix.apply_stage(7, 1, workspace, evidence) == 0
+    assert len(calls) == 1
 
 
 def test_apply_round_two_continues_from_the_previous_branch(monkeypatch, tmp_path, capsys):
@@ -1136,6 +1339,30 @@ def test_version_targets_from_records_splits_by_version():
     mapping = fix._version_targets_from_records(records, ["main", "v0.34.0"])
 
     assert mapping == {"main": ["t1", "t2", "t4"], "v0.34.0": ["t3", "t4"]}
+
+
+def test_build_digest_groups_failed_targets_by_lane(tmp_path):
+    digest = fix._build_digest(
+        [],
+        [],
+        [],
+        tmp_path,
+        {
+            "v0.34.0": ["tests/e2e/a.py::test_a", "tests/e2e/b.py::test_b"],
+            "98477bfe": [],  # an empty lane bucket is skipped, not rendered
+        },
+    )
+    assert "## Failed targets by vLLM lane" in digest
+    assert "- vllm@v0.34.0: 2 target(s): tests/e2e/a.py::test_a, tests/e2e/b.py::test_b" in digest
+    assert "verified independently" in digest
+    assert "98477bfe" not in digest
+    assert "## Failing checks to repair" in digest
+
+
+def test_build_digest_without_lanes_stays_unchanged(tmp_path):
+    digest = fix._build_digest([], [], [], tmp_path)
+    assert digest.startswith("## Failing checks to repair")
+    assert "vLLM lane" not in digest
 
 
 def test_version_target_map_requires_full_coverage():

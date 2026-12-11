@@ -647,8 +647,29 @@ def _write_scan_evidence(
 # --- Scan stage ---
 
 
-def _build_digest(records: list[dict], infra: list[dict], notes: list[str], artifacts_root: Path) -> str:
-    lines = ["## Failing checks to repair"]
+def _build_digest(
+    records: list[dict],
+    infra: list[dict],
+    notes: list[str],
+    artifacts_root: Path,
+    version_targets: dict[str, list[str]] | None = None,
+) -> str:
+    lines: list[str] = []
+    # Lane-first framing: the per-record "vllm ref under test" line is easy to
+    # skim past, and a round that fixes only one lane's failures ships a no-op
+    # for the other (PR 25714: round 1 repaired the main-lane contract failure
+    # while both release-lane failures sat unaddressed in the same evidence).
+    lanes = [(ref, lane_targets) for ref, lane_targets in (version_targets or {}).items() if lane_targets]
+    if lanes:
+        lines += ["## Failed targets by vLLM lane"]
+        for ref, lane_targets in lanes:
+            lines.append(f"- vllm@{ref}: {len(lane_targets)} target(s): " + ", ".join(lane_targets))
+        lines += [
+            "",
+            "Every lane above is verified independently after the fix: a failure that",
+            "appears on only one lane needs a fix that changes THAT lane's behaviour.",
+        ]
+    lines += ["## Failing checks to repair"]
     for record in records:
         lines += ["", f"### {record['name']} ({record.get('conclusion', '?')})"]
         if record.get("vllm_ref"):
@@ -974,7 +995,7 @@ def scan_stage(pr: int, round_no: int, source_run_id: str, wait_minutes: int) ->
         print(json.dumps({"ok": True, "has_fixables": False, "head_sha": head_sha}))
         return 1
 
-    digest = _build_digest(content, infra, notes, artifacts_root)
+    digest = _build_digest(content, infra, notes, artifacts_root, version_targets)
     document = _scan_document(
         pr,
         round_no,
@@ -989,6 +1010,17 @@ def scan_stage(pr: int, round_no: int, source_run_id: str, wait_minutes: int) ->
         precommit_failed=precommit_failed,
         vllm_versions=vllm_versions,
         version_targets=version_targets,
+        # Machine-readable per-check view of the content failures: the apply
+        # stage's coverage check (see `_uncovered_checks`) reads this to know
+        # which checks the fix summary must account for.
+        checks=[
+            {
+                "name": record["name"],
+                "vllm_ref": record.get("vllm_ref", ""),
+                "targets": list(record.get("targets") or []),
+            }
+            for record in content
+        ],
     )
     _write_scan_evidence(evidence, document, records, superseded, cancelled)
 
@@ -1352,6 +1384,49 @@ def _route_for_verification(workspace: Path, scan: dict) -> tuple[list[dict], li
     return groups, verify_matrix, vllm_versions
 
 
+def _normalise_check_name(name: str) -> str:
+    return " ".join(str(name or "").lower().split())
+
+
+def _uncovered_checks(scan: dict, summary: dict) -> list[str]:
+    """Content-failure checks the agent's summary does not account for.
+
+    PR 25714 round 1 fixed only the main-lane contract failure while both
+    release-lane failures were in the very same evidence; the targeted
+    verification then rejected the push and a whole extra round (scan + agent
+    + NPU legs) was spent on what one more focused agent pass covers.  The
+    summary's ``items`` (one per failing check, per the prompt schema) is the
+    primary signal; a summary without items degrades to the legacy text
+    match — a check counts as covered when its name or one of its failed
+    targets appears in ``targets_fixed``/``summary``/``notes``.  A scan
+    without a ``checks`` list (older rounds) enforces nothing.
+    """
+    checks = [dict(entry) for entry in (scan.get("checks") or []) if entry.get("name")]
+    if not checks:
+        return []
+    covered: set[str] = set()
+    items = [item for item in (summary.get("items") or []) if isinstance(item, dict)]
+    if items:
+        named = {_normalise_check_name(item.get("check") or item.get("id") or "") for item in items}
+        named.discard("")
+        for entry in checks:
+            norm = _normalise_check_name(entry["name"])
+            # Bidirectional substring: the agent may shorten a long matrix
+            # job name, and an over-long item may quote only the card part.
+            if any(norm and (n == norm or n in norm or norm in n) for n in named):
+                covered.add(entry["name"])
+        return [entry["name"] for entry in checks if entry["name"] not in covered]
+    text = " ".join(str(summary.get(key) or "") for key in ("summary", "notes"))
+    for value in summary.get("targets_fixed") or []:
+        text += f" {value}"
+    low = text.lower()
+    for entry in checks:
+        norm = _normalise_check_name(entry["name"])
+        if (norm and norm in low) or any(str(target).lower() in low for target in entry.get("targets") or []):
+            covered.add(entry["name"])
+    return [entry["name"] for entry in checks if entry["name"] not in covered]
+
+
 def apply_stage(pr: int, round_no: int, workspace: Path, evidence_root: Path | None = None) -> int:
     """Fix the failures, verify the cheap gates, publish the verify branch."""
     evidence_root = evidence_root or EVIDENCE_DIR
@@ -1431,6 +1506,37 @@ def apply_stage(pr: int, round_no: int, workspace: Path, evidence_root: Path | N
     recovered = recover_agent_commit(workspace, entry)
     if recovered:
         print(f"[main2main-pr] {recovered}", file=sys.stderr)
+
+    # Coverage check (PR 25714): the round-1 agent repaired only the
+    # main-lane failure while the release-lane failures sat in its evidence;
+    # the verify legs then rejected the push and a full extra round was spent
+    # on what one more focused agent pass covers.  One bounded retry, then
+    # the CI verification stays the final judge — this never replaces it.
+    if os.environ.get("MAIN2MAIN_FIX_COVERAGE_CHECK", "1") != "0":
+        missing = _uncovered_checks(scan, load_fix_summary())
+        if missing:
+            print(
+                "[main2main-pr] fix summary does not cover: " + ", ".join(missing),
+                file=sys.stderr,
+            )
+            try:
+                coverage = run_agent(
+                    build_fix_prompt(
+                        scan,
+                        round_no,
+                        coverage_retry="\n".join(f"- {name}" for name in missing),
+                        workspace=workspace,
+                    ),
+                    workspace,
+                    model,
+                )
+                write_trace(coverage.stdout, evidence_root / f"agent-trace-r{round_no}-coverage.jsonl")
+                if coverage.returncode == 0:
+                    recover_agent_commit(workspace, entry)
+                else:
+                    print("[main2main-pr] coverage retry agent failed; verification decides", file=sys.stderr)
+            except (subprocess.TimeoutExpired, OSError) as exc:
+                print(f"[main2main-pr] coverage retry agent launch failed: {exc}", file=sys.stderr)
 
     blocked = drop_ci_changes(workspace, ci_snapshot)
     if blocked:
