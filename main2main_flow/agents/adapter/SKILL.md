@@ -588,6 +588,21 @@ imports a `vllm.*` module the target main moved or removed: follow the
 module to its new home (moving the transformers pin in BOTH
 `requirements.txt` and `pyproject.toml` if it went there) — never add a
 mypy override.  Mechanical fixes — do NOT re-analyze the upstream patch.
+
+**A test-side import rewritten to fix a collection error must carry its
+mypy ignore in the SAME edit.**  When a test fails collection because its
+package name resolves into the vLLM tree (e.g. vLLM ships a regular
+`examples/` package that shadows the repo's `examples/`), the fix is to
+import the module directly from the directory the test already puts on
+`sys.path`.  mypy cannot resolve such a path — it never executes the
+`sys.path.insert` — so the very next gate round reports
+`[import-not-found]` on that line.  Append
+`# type: ignore[import-not-found]` as you rewrite it: the gate usually has
+one round left at that point, and a collection fix that trades one red for
+another still fails the gate (run 48621545587: the last fix cleared the
+proxy collection error and introduced exactly this mypy error, so the full
+certification round failed with zero fix rounds left and no PR shipped).
+
 After fixing, e2e re-runs; if it fails, the fix regressed — revert and
 retry.
 

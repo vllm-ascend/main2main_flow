@@ -514,7 +514,7 @@ Fix per-code:
 | `[arg-type]` | argument type mismatch | fix argument type, add cast, or guard by version |
 | `[return-value]` | return type mismatch | fix return type or add cast |
 | `[assignment]` | incompatible assignment | fix variable type or add cast |
-| `[import-not-found]` | module not found (version-guarded import) | add `# type: ignore[import-not-found]` on the import line |
+| `[import-not-found]` | module not found (version-guarded import, or a test module imported from a `sys.path.insert`-ed directory) | add `# type: ignore[import-not-found]` on the import line |
 | `[import-untyped]` | module installed but missing `py.typed` (triton, torch_npu) | add `# type: ignore[import-untyped]` on the import line |
 | `[attr-defined]` | attribute not found | fix attribute name, or `# type: ignore[attr-defined]` if dynamic |
 | `[no-redef]` | redefinition of name | use different name or guard with version |
