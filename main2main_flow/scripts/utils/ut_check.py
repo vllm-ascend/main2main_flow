@@ -306,7 +306,12 @@ def _numpy_drifted(spec: str, installed: str) -> bool:
 
 
 def _installed_distributions(venv_python: str | Path) -> dict[str, str]:
-    """Map normalized distribution names to versions installed in the venv."""
+    """Map canonicalized distribution names to installed versions.
+
+    An empty dict means the PROBE failed (venv python unusable, timeout,
+    unparseable JSON), not "nothing is installed" — callers must fail
+    closed, see _install_missing_release_requirements.
+    """
     probe = (
         "import importlib.metadata as m, json, re; "
         "print(json.dumps({re.sub(r'[-_.]+', '-', "
@@ -321,19 +326,113 @@ def _installed_distributions(venv_python: str | Path) -> dict[str, str]:
         return {}
 
 
+_UT_RELEASE_INSTALL_ENV = "MAIN2MAIN_UT_RELEASE_INSTALL"
+
+# Distributions whose venv-local copy shadows the image for BOTH lanes.  Their
+# versions are never reconciled, even in "versions" mode: v0.34.0's release
+# tree pins compressed-tensors == 0.17.0 / xgrammar == 0.2.8 /
+# transformers < 5.23.0 while the vllm main tree wants 0.20.1 / 0.2.9 /
+# < 5.28.0, and the UT venv is --system-site-packages, so a venv-local
+# install silently replaces the image's package for the MAIN batch too.
+_SHARED_RUNTIME_PINS = (
+    "torch", "torchvision", "torchaudio", "torch-npu", "triton",
+    "numpy", "transformers", "tokenizers", "safetensors", "xgrammar",
+    "compressed-tensors", "vllm", "setuptools", "wheel", "pip",
+)
+
+
+def _ut_release_install_mode() -> str:
+    """How the release tree's requirements are applied to the shared venv.
+
+    ``missing`` (default) installs only distributions the venv does not have
+    at all — the lm-format-enforcer shape from run 48621545587, and the one
+    direction that cannot downgrade a main-lane pin.  ``versions`` also
+    reconciles version mismatches, guarded twice: never a downgrade, and
+    never a shared runtime pin.  ``off``/``0`` disables the install.
+
+    ``MAIN2MAIN_UT_RELEASE_INSTALL`` overrides.
+    """
+    raw = os.environ.get(_UT_RELEASE_INSTALL_ENV, "missing").strip().lower()
+    if raw in ("0", "false", "no", "off", "none", "disable", "disabled"):
+        return "off"
+    if raw in ("1", "true", "yes", "all", "version", "versions"):
+        return "versions"
+    return "missing"
+
+
+def _release_pin_is_shared(name: str) -> bool:
+    """True when a release-tree pin for this name also feeds the main lane."""
+    return any(name == p or name.startswith(p + "-")
+               for p in _SHARED_RUNTIME_PINS)
+
+
+def _would_downgrade(specifier, current: str) -> bool:
+    """True when the only way to satisfy ``specifier`` is to LOWER ``current``.
+
+    A release tree older than the image (the common case: main2main upgrades
+    the main pin to a *newer* vLLM than the release tag) declares older
+    pins.  Installing them into the shared venv turns a healthy main lane
+    into a new class of "environment" failures the adapter cannot fix — and
+    pip happily does it because the old code treated "venv version is newer"
+    as "missing".
+    """
+    try:
+        from packaging.version import Version
+        inst = Version(current)
+        spec_list = list(specifier)
+    except Exception:
+        return False
+    named = []
+    for spec in spec_list:
+        try:
+            named.append(Version(spec.version))
+        except Exception:
+            continue            # wildcard (!=6.30.*), unparseable: ignore
+    return bool(named) and inst > max(named)
+
+
 def _install_missing_release_requirements(
-        venv_python: str | Path, vllm_release_path: str | Path) -> None:
-    """Install requirements declared by the release tree that the venv lacks."""
-    if not venv_python:
-        return
+        venv_python: str | Path, vllm_release_path: str | Path) -> dict:
+    """Install release-tree requirements the shared UT venv lacks.
+
+    Run 48621545587's last gate pass blocked on three
+    ``test_patch_structured_output`` nodes whose only defect was
+    ``ModuleNotFoundError: lmformatenforcer``: the release lane imports the
+    release tree's own dependencies, but the venv was built from the main
+    tree.  The release tree's ``requirements/common.txt`` declares
+    ``lm-format-enforcer == 0.11.3``, so the missing wheel is the whole
+    defect — but the fix has to stay narrow, because this venv is
+    ``--system-site-packages`` and shared with the main batch:
+
+    * only ABSENT distributions are installed by default;
+    * version reconciliation (``MAIN2MAIN_UT_RELEASE_INSTALL=versions``)
+      never downgrades and never touches a shared runtime pin;
+    * a failed probe installs NOTHING (``{}`` is an environment failure, not
+      "the venv is empty");
+    * every outcome is returned as a summary dict and never raised, so a
+      failed install is visible in ``quality_gate.json`` instead of turning
+      into a bare ModuleNotFoundError two lanes later.
+    """
+    mode = _ut_release_install_mode()
+    summary: dict = {"mode": mode, "installed": [], "skipped": [], "error": ""}
+    if mode == "off" or not venv_python:
+        return summary
     req_file = Path(vllm_release_path) / "requirements" / "common.txt"
     if not req_file.exists():
-        return
+        return summary
     from packaging.requirements import InvalidRequirement, Requirement
-    from packaging.version import Version
+    from packaging.utils import canonicalize_name
+    from packaging.version import InvalidVersion, Version
 
     installed = _installed_distributions(venv_python)
+    if not installed:
+        summary["error"] = ("installed-distribution probe returned nothing; "
+                            "release requirements not installed")
+        ts_print(f"[pre_ci] ut: WARNING — {summary['error']}")
+        return summary
+
     missing: list[str] = []
+    seen: set[str] = set()
     for raw in req_file.read_text(encoding="utf-8").splitlines():
         line = raw.split("#", 1)[0].strip()
         if not line:
@@ -341,17 +440,70 @@ def _install_missing_release_requirements(
         try:
             req = Requirement(line)
         except InvalidRequirement:
-            continue
+            continue        # -r include / URL / option lines: not ours
         if req.marker and not req.marker.evaluate():
             continue
-        current = installed.get(req.name)
-        if current is None or not req.specifier.contains(
-                Version(current), prereleases=True):
+        # The probe keys are canonical ("outlines-core") while
+        # Requirement.name keeps the source spelling ("outlines_core"), so an
+        # unnormalized lookup reports four SATISFIED packages as missing every
+        # round — and re-runs pip for them (2x180s on a network-less runner).
+        name = canonicalize_name(req.name)
+        if name in seen:
+            continue
+        current = installed.get(name)
+        if current is None:
+            seen.add(name)
             missing.append(str(req))
-    if missing:
-        ts_print(f"[pre_ci] ut: installing release-only requirements: "
-                 f"{', '.join(missing)}")
-        pip_install_with_fallback(venv_python, list(missing))
+            continue
+        if mode != "versions":
+            continue
+        try:
+            satisfied = req.specifier.contains(Version(current),
+                                               prereleases=True)
+        except InvalidVersion:
+            continue        # unparseable installed version: leave it alone
+        if satisfied:
+            continue
+        if _release_pin_is_shared(name):
+            summary["skipped"].append(f"{name} {current} (shared runtime pin)")
+            ts_print(f"[pre_ci] ut: WARNING — not reconciling {name} "
+                     f"{current} to release {req.specifier}: shared with the "
+                     f"main lane (the venv shadows the image for both)")
+            continue
+        if _would_downgrade(req.specifier, current):
+            summary["skipped"].append(f"{name} {current} (downgrade)")
+            ts_print(f"[pre_ci] ut: WARNING — not downgrading {name} "
+                     f"{current} to release {req.specifier}; the main lane "
+                     f"needs the newer one")
+            continue
+        seen.add(name)
+        missing.append(str(req))
+
+    if not missing:
+        return summary
+    ts_print(f"[pre_ci] ut: installing release requirements ({mode}): "
+             f"{', '.join(missing)}")
+    try:
+        r = pip_install_with_fallback(venv_python, list(missing))
+    except subprocess.TimeoutExpired:
+        summary["error"] = "pip install timed out"
+        ts_print("[pre_ci] ut: WARNING — release requirement install TIMED "
+                 "OUT; the lanes keep the venv as it is")
+        return summary
+    except OSError as exc:
+        summary["error"] = f"pip install could not start: {exc}"
+        ts_print(f"[pre_ci] ut: WARNING — {summary['error']}")
+        return summary
+    if r.returncode != 0:
+        tail = (r.stderr or r.stdout or "").strip().splitlines()[-3:]
+        summary["error"] = (f"pip install failed (rc={r.returncode}): "
+                            + " / ".join(tail))[:400]
+        ts_print(f"[pre_ci] ut: WARNING — {summary['error']}")
+        return summary
+    summary["installed"] = list(missing)
+    ts_print(f"[pre_ci] ut: release requirements installed: "
+             f"{', '.join(missing)}")
+    return summary
 
 
 def _ensure_ut_venv(target_numpy_spec: str) -> tuple[Path | None, str]:
@@ -1041,10 +1193,16 @@ def check_ut(repo: Path, vllm_path: str | Path | None = None,
     # release tuple is appended only when both the worktree and the tag
     # are available — otherwise the run degrades to main-only.
     versions: list[tuple[str, Path, str]] = [("main", Path(vllm_path), "")]
+    # Release-tree requirements the shared venv lacks (lmformatenforcer, run
+    # 48621545587).  Called ONCE, before the fan-out: the venv is shared, so
+    # installing from inside a shard job would mutate the environment the
+    # sibling jobs are importing.
+    release_install: dict = {}
     if vllm_release_path and release_tag:
         rel_ver = release_tag.lstrip("v")
         versions.append((rel_ver, Path(vllm_release_path), rel_ver))
-        _install_missing_release_requirements(venv_python, Path(vllm_release_path))
+        release_install = _install_missing_release_requirements(
+            venv_python, Path(vllm_release_path))
 
     # A reduced run is a handful of node IDs: splitting it would only add
     # process startups and re-imports.
@@ -1241,6 +1399,21 @@ def check_ut(repo: Path, vllm_path: str | Path | None = None,
                              f"{shard_count} shards: {agg}")
         aggregate_note = ("; " + "; ".join(agg_lines)) if agg_lines else ""
 
+        # What the release-lane install did, in the detail string the fix
+        # adapter and quality_gate.json read (a silent pip failure used to
+        # surface only as a ModuleNotFoundError two lanes later).
+        install_note = ""
+        if release_install.get("installed"):
+            install_note = ("; release deps installed: "
+                            + ", ".join(release_install["installed"]))
+        elif release_install.get("error"):
+            install_note = ("; release deps NOT installed: "
+                            + release_install["error"][:200])
+        elif release_install.get("skipped"):
+            names = ", ".join(s.split(" (")[0]
+                              for s in release_install["skipped"])
+            install_note = f"; release deps held back: {names}"
+
         baseline_note = ""
         if baseline_violations:
             # Print the baseline-matched failures as their OWN list with a
@@ -1269,10 +1442,11 @@ def check_ut(repo: Path, vllm_path: str | Path | None = None,
             return {"violations": [],
                     "detail": f"UT clean ({scope_note}, "
                               f"{batch_note})" + aggregate_note
-                    + baseline_note,
+                    + baseline_note + install_note,
                     "log_path": str(log_path),
                     "venv_python": str(venv_python) if venv_dir else "",
                     "failed_nodes": failed_nodes,
+                    "release_install": release_install,
                     "reduced": reduced}
         ts_print(f"\n[pre_ci] ut: {len(all_violations)} NEW failure(s) "
                  f"(blocking):")
@@ -1282,10 +1456,11 @@ def check_ut(repo: Path, vllm_path: str | Path | None = None,
             ts_print(f"  ... and {len(all_violations) - 20} more")
         return {"violations": all_violations,
                 "detail": f"{len(all_violations)} new UT failure(s): "
-                          + "; ".join(details) + baseline_note,
+                          + "; ".join(details) + baseline_note + install_note,
                 "log_path": str(log_path),
                 "venv_python": str(venv_python) if venv_dir else "",
                 "failed_nodes": failed_nodes,
+                "release_install": release_install,
                 "reduced": reduced}
     finally:
         # The venv persists across attempts/steps (recreated only on numpy

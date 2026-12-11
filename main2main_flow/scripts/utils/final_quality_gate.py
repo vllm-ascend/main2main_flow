@@ -370,6 +370,10 @@ def run_final_quality_gate(
         "venv_python": ut.get("venv_python", ""),
         "failed_nodes": ut.get("failed_nodes", []),
         "reduced": bool(ut.get("reduced", False)),
+        # Did the release-lane requirements install run, and did it work?
+        # Without this the only trace of a failed pip was a bare
+        # ModuleNotFoundError in the release batch.
+        "release_install": ut.get("release_install") or {},
     })
 
     failed = [c for c in checks if not c["passed"]]

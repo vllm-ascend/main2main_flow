@@ -156,6 +156,28 @@ with `VLLM_VERSION=<tag>` (release-lane failures matching
 `release_ut_baseline.json` never block); a reduced round only re-runs the
 release batch when the release lane produced the failure.
 `MAIN2MAIN_UT_GATE=0` disables UT in the gate.
+The release batch grades the release tree against the SAME venv the main
+batch uses, so a dependency only the release tree declares reads as a
+`ModuleNotFoundError` and burns fix rounds on an environment defect (run
+48621545587: three structured-output nodes blocked on `lmformatenforcer`,
+declared as `lm-format-enforcer == 0.11.3` in v0.34.0's
+`requirements/common.txt`).  `check_ut` therefore installs the release tree's
+`requirements/common.txt` entries the venv LACKS — once, before the fan-out
+(`_install_missing_release_requirements`).  The venv is
+`--system-site-packages` and shared with the main batch, so the defaults are
+narrow on purpose: absent-only (`MAIN2MAIN_UT_RELEASE_INSTALL=versions` also
+reconciles versions, but never a downgrade and never a shared runtime pin —
+`torch*`, `numpy`, `transformers`, `compressed-tensors`, `xgrammar`,
+`setuptools`, … — because the release tree's pins are OLDER than main's and a
+venv-local install shadows the image for both lanes; `=0` disables), an
+unreadable distribution probe installs NOTHING (fail closed, never
+"everything is missing"), name lookups are canonicalized (`outlines_core` vs
+`outlines-core` used to re-pip four satisfied packages every round), and the
+outcome lands in the UT `detail` plus `quality_gate.json`
+(`checks[ut].release_install`) instead of surfacing as a bare import error.
+Node-exact `release_ut_baseline.json` entries stay necessary for failures no
+requirement can fix — the proxy `Could not import module "probe"` cases are a
+spawn-path problem, not a missing wheel.
 
 Two things make a full gate round affordable (run 48621545587 spent 3h48m
 in the gate, 28 min of it per full UT pass, with every NPU idle):
@@ -402,6 +424,7 @@ upstream CI stays the only test executor — the watcher runs no tests itself.
 | `MAIN2MAIN_UT_GATE` | `0` disables UT in the final quality gate (default: `1`). With `PRE_CI_STATICS=0` this means UT runs nowhere — the gate prints a warning. |
 | `MAIN2MAIN_UT_SHARDS` | Contiguous shards per UT lane (default: `1` = the pre-2026-12 single-process batch, byte-compatible). A full lane is ~29.8k tests at a uniform ~27.6 ms/test, so `4` cuts a ~28 min pass to ~7 min; raise it only after the equivalence run on one tree (`failed_nodes` must match 1-vs-N). |
 | `MAIN2MAIN_UT_LANES_PARALLEL` | `0` serializes the main and release UT batches (default: `1` — they are separate processes over separate vllm trees, so overlapping them halves the lane wall clock; the switch to flip when bisecting a concurrency-shaped failure). |
+| `MAIN2MAIN_UT_RELEASE_INSTALL` | How the release tree's `requirements/common.txt` is applied to the shared UT venv (default: `missing` = only distributions the venv lacks; `versions` = also reconcile version mismatches, but never a downgrade and never a shared runtime pin; `0` disables). The venv is `--system-site-packages`, so a release pin older than main's would shadow the image for BOTH lanes. |
 | `MAIN2MAIN_GATE_PARALLEL_STATICS` | `0` restores the serial `format → mypy → mypy-tests-imports → vllm-imports → ut` order in the gate (default: `1` — the four read-only checks run concurrently after `format`, so a round costs `max(mypy, ut)` instead of the sum). |
 | `MAIN2MAIN_E2E_RUNTIME_SCOPE` | `0` restores "any gate edit re-arms the wide e2e" (default: `1` — only a RUNTIME edit does; `tests/ut/**`, `docs/**`, `.github/**` and `*.md` are outside the slice, so a unit-test-only static fix keeps the e2e verdict and its memo hit). |
 | `MAIN2MAIN_GATE_CONFIRM_FULL` | `0` skips the full certification pass after a green REDUCED gate fix round (default: `1`; skipping it accepts that the un-rerun checks are unverified). |

@@ -1040,3 +1040,191 @@ def test_ut_lanes_parallel_switch(monkeypatch):
     assert ut_check._ut_lanes_parallel() is True
     monkeypatch.setenv("MAIN2MAIN_UT_LANES_PARALLEL", "0")
     assert ut_check._ut_lanes_parallel() is False
+
+
+# --- release-lane requirements install (PR #22 hardening) -------------------
+# Run 48621545587's last gate pass blocked on three structured-output nodes
+# whose only defect was ``ModuleNotFoundError: lmformatenforcer``: the release
+# lane imports the release tree's own deps, but the venv was built from the
+# main tree.  The venv is --system-site-packages and shared by BOTH lanes, so
+# the install has to be absent-only by default and must never downgrade a pin
+# the main tree needs (v0.34.0 pins compressed-tensors==0.17.0 /
+# xgrammar==0.2.8 / transformers<5.23.0 while main wants 0.20.1/0.2.9/<5.28.0).
+
+
+def _release_req_rig(tmp_path, monkeypatch, common_txt, installed,
+                     mode=None, rc=0, stderr=""):
+    """Rig for the release-requirements installer: fake venv + fake pip."""
+    venv = tmp_path / "venv"
+    (venv / "bin").mkdir(parents=True)
+    (venv / "bin" / "python").write_text("")
+    release = tmp_path / "vllm-release"
+    (release / "requirements").mkdir(parents=True)
+    (release / "requirements" / "common.txt").write_text(
+        common_txt, encoding="utf-8")
+    monkeypatch.setattr(ut_check, "_installed_distributions",
+                        lambda _p: dict(installed))
+    if mode is None:
+        monkeypatch.delenv("MAIN2MAIN_UT_RELEASE_INSTALL", raising=False)
+    else:
+        monkeypatch.setenv("MAIN2MAIN_UT_RELEASE_INSTALL", mode)
+    calls: list[list[str]] = []
+
+    def _fake_pip(_python, args):
+        calls.append(list(args))
+        return SimpleNamespace(returncode=rc, stdout="", stderr=stderr)
+
+    monkeypatch.setattr(ut_check, "pip_install_with_fallback", _fake_pip)
+    return venv, release, calls
+
+
+def test_release_requirements_install_only_absent(tmp_path, monkeypatch):
+    common = ("\n# release vllm common.txt\n"
+              "lm-format-enforcer == 0.11.3\n"
+              "outlines_core == 0.2.14\n"
+              "typing_extensions >= 4.10\n"
+              "mistral_common[image] >= 1.13.0\n"
+              "transformers >= 5.16.1, < 5.23.0\n"
+              "-r cuda.txt\n")
+    venv, release, calls = _release_req_rig(
+        tmp_path, monkeypatch, common,
+        {"outlines-core": "0.2.14", "typing-extensions": "4.15.0",
+         "mistral-common": "1.14.0", "transformers": "5.25.0"})
+
+    summary = ut_check._install_missing_release_requirements(venv, release)
+
+    # ONE pip call, for the one truly absent wheel.  The underscore-named
+    # packages are satisfied: the probe keys are canonical, so the lookup must
+    # canonicalize too (otherwise four satisfied packages re-pip every round,
+    # and a network-less runner pays 2x180s for the privilege).  The default
+    # mode leaves the installed transformers alone.
+    assert calls == [["lm-format-enforcer==0.11.3"]]
+    assert summary["installed"] == ["lm-format-enforcer==0.11.3"]
+    assert summary["mode"] == "missing"
+    assert summary["error"] == ""
+
+
+def test_release_requirements_probe_failure_installs_nothing(
+        tmp_path, monkeypatch):
+    """``{}`` is a broken probe, not an empty venv."""
+    venv, release, calls = _release_req_rig(
+        tmp_path, monkeypatch, "lm-format-enforcer == 0.11.3\n", {})
+
+    summary = ut_check._install_missing_release_requirements(venv, release)
+
+    # Fail CLOSED: reading {} as "everything is missing" would install all
+    # ~60 requirements — older pins included — into the shared venv.
+    assert calls == []
+    assert "probe returned nothing" in summary["error"]
+
+
+def test_release_requirements_versions_mode_refuses_downgrades(
+        tmp_path, monkeypatch):
+    common = ("lm-format-enforcer == 0.11.3\n"
+              "compressed-tensors == 0.17.0\n"
+              "xgrammar == 0.2.8\n"
+              "transformers >= 5.16.1, < 5.23.0\n"
+              "setuptools >= 78.1.1, < 81.0.0\n"
+              "typing_extensions >= 4.10\n")
+    venv, release, calls = _release_req_rig(
+        tmp_path, monkeypatch, common,
+        {"lm-format-enforcer": "0.10.6", "compressed-tensors": "0.20.1",
+         "xgrammar": "0.2.9", "transformers": "5.25.0",
+         "setuptools": "82.0.0", "typing-extensions": "4.15.0"},
+        mode="versions")
+
+    summary = ut_check._install_missing_release_requirements(venv, release)
+
+    # The legitimate upgrade (non-shared, release pin newer) is installed;
+    # every main-lane pin the older release tree disagrees with is held back.
+    assert calls == [["lm-format-enforcer==0.11.3"]]
+    assert summary["installed"] == ["lm-format-enforcer==0.11.3"]
+    held = " ".join(summary["skipped"])
+    for name in ("compressed-tensors", "xgrammar", "transformers",
+                 "setuptools"):
+        assert name in held
+    # ... and nothing was held back for a package the venv already satisfies.
+    assert "typing-extensions" not in held
+
+
+def test_release_requirements_off_and_mode_parsing(tmp_path, monkeypatch):
+    for raw, want in (("0", "off"), ("off", "off"), ("no", "off"),
+                      ("1", "versions"), ("versions", "versions"),
+                      ("all", "versions"), ("junk", "missing")):
+        monkeypatch.setenv("MAIN2MAIN_UT_RELEASE_INSTALL", raw)
+        assert ut_check._ut_release_install_mode() == want
+    monkeypatch.delenv("MAIN2MAIN_UT_RELEASE_INSTALL", raising=False)
+    assert ut_check._ut_release_install_mode() == "missing"
+
+    venv, release, calls = _release_req_rig(
+        tmp_path, monkeypatch, "lm-format-enforcer == 0.11.3\n", {}, mode="0")
+    summary = ut_check._install_missing_release_requirements(venv, release)
+    assert calls == []
+    assert summary["installed"] == []
+    assert summary["error"] == ""
+
+
+def test_release_requirements_pip_failure_is_reported(tmp_path, monkeypatch):
+    venv, release, calls = _release_req_rig(
+        tmp_path, monkeypatch, "lm-format-enforcer == 0.11.3\n",
+        {"tqdm": "4.67.0"}, rc=1,
+        stderr="ERROR: No matching distribution found for lm-format-enforcer")
+
+    summary = ut_check._install_missing_release_requirements(venv, release)
+
+    assert len(calls) == 1
+    # Never raised, and never silent: the failure is evidence, not a bare
+    # ModuleNotFoundError two lanes later.
+    assert "rc=1" in summary["error"]
+    assert "No matching distribution" in summary["error"]
+    assert summary["installed"] == []
+
+
+def test_release_requirements_timeout_is_reported(tmp_path, monkeypatch):
+    venv, release, _calls = _release_req_rig(
+        tmp_path, monkeypatch, "lm-format-enforcer == 0.11.3\n",
+        {"tqdm": "4.67.0"})
+
+    def _boom(*_a, **_k):
+        raise ut_check.subprocess.TimeoutExpired("pip", 180)
+
+    monkeypatch.setattr(ut_check, "pip_install_with_fallback", _boom)
+
+    summary = ut_check._install_missing_release_requirements(venv, release)
+
+    assert "timed out" in summary["error"]
+
+
+def test_check_ut_surfaces_release_install_in_detail(tmp_path, monkeypatch):
+    repo, vllm, release, _seen = _dual_lane_setup(
+        tmp_path, monkeypatch,
+        {"main": "1 passed in 0.01s\n", "release": "1 passed in 0.01s\n"})
+    monkeypatch.setattr(
+        ut_check, "_install_missing_release_requirements",
+        lambda _py, _rel: {"mode": "missing",
+                           "installed": ["lm-format-enforcer==0.11.3"],
+                           "skipped": [], "error": ""})
+
+    result = check_ut(repo, vllm_path=vllm, vllm_release_path=release,
+                      release_tag="v0.34.0")
+
+    assert result["release_install"]["installed"] == [
+        "lm-format-enforcer==0.11.3"]
+    assert "release deps installed: lm-format-enforcer==0.11.3" in (
+        result["detail"])
+
+
+def test_check_ut_reports_failed_release_install(tmp_path, monkeypatch):
+    repo, vllm, release, _seen = _dual_lane_setup(
+        tmp_path, monkeypatch,
+        {"main": "1 passed in 0.01s\n", "release": "1 passed in 0.01s\n"})
+    monkeypatch.setattr(
+        ut_check, "_install_missing_release_requirements",
+        lambda _py, _rel: {"mode": "missing", "installed": [], "skipped": [],
+                           "error": "pip install failed (rc=1): offline"})
+
+    result = check_ut(repo, vllm_path=vllm, vllm_release_path=release,
+                      release_tag="v0.34.0")
+
+    assert "release deps NOT installed" in result["detail"]
+    assert "rc=1" in result["detail"]
