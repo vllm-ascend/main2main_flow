@@ -843,6 +843,56 @@ def _load_release_baseline() -> set[str]:
         return set()
 
 
+def _release_inherits_main_baseline() -> bool:
+    """Whether the release lane may also use this run's main-lane snapshot.
+
+    Default ON.  A node that already fails on the pristine base tree keeps
+    failing on the release lane for the same environment reason — run
+    48709591650 lost its PR exactly there: the main lane's 158 failures all
+    matched ``base_ut_failures.json`` while the release lane's copies of the
+    SAME nodes (148 ``FileNotFoundError`` from a log handler whose tmp dir a
+    test had deleted, 4 nodeless collection errors) were "new", because the
+    snapshot was only consulted for main-lane tokens.  The gate then spent
+    all 5 fix rounds on ``tests/ut/**`` and the post-fix full confirmation
+    still reported them.
+
+    Inheriting is guarded by the failure KIND (see ``_failure_kind``): the
+    exemption only applies while the release lane fails the node the same way
+    the main lane did in this round, so a genuine release-only contract break
+    on a node the base tree already fails (TypeError/AttributeError/... where
+    main saw FileNotFoundError) still blocks.  ``=0`` restores the strict
+    lane-scoped rule of ``release_ut_baseline.json``.
+    """
+    return os.environ.get(
+        "MAIN2MAIN_UT_RELEASE_INHERIT_MAIN", "1").lower() not in (
+            "0", "false", "no", "off")
+
+
+def _failure_kind(line: str) -> str:
+    """Exception class named by a pytest ``FAILED``/``ERROR`` summary line.
+
+    ``"FAILED x.py::t - FileNotFoundError: [Errno 2] ..."`` →
+    ``"FileNotFoundError"``; a bare assertion (pytest's rewritten
+    ``assert b'done' in ...``) → ``"AssertionError"``; anything unparseable →
+    ``"unknown"``.  Used only to compare the two UT lanes' copies of the same
+    node: a differing kind is a signal the release lane hit something the
+    base tree did not.
+    """
+    parts = line.split(" - ", 1)
+    if len(parts) < 2:
+        return "unknown"
+    detail = parts[1].strip()
+    if detail.startswith("assert"):
+        return "AssertionError"
+    m = re.match(r"([A-Za-z_][\w.]*)(?::|$|\s)", detail)
+    if not m:
+        return "unknown"
+    name = m.group(1)
+    if name.endswith(("Error", "Exception", "Interrupt", "Warning")):
+        return name
+    return "unknown"
+
+
 def _ut_shards() -> int:
     """Contiguous shards per lane (``MAIN2MAIN_UT_SHARDS``, default 1).
 
@@ -1034,9 +1084,12 @@ def check_ut(repo: Path, vllm_path: str | Path | None = None,
     cpu-ut, so this is the only UT-level signal for the release lane.
     Release-batch node IDs listed in ``release_ut_baseline.json`` are
     reported but never block (pre-existing release-lane failures are not
-    the adaptation's fault).  Main-lane node IDs matching this run's
-    base-tree snapshot (``known_failures``, defaulting to the workspace
-    ``base_ut_failures.json`` recorded at kickoff by
+    the adaptation's fault), and a release-lane node that this run's
+    base-tree snapshot already fails on the main lane is exempted the same
+    way while both lanes fail it with the same exception kind (see
+    :func:`_release_inherits_main_baseline`).  Main-lane node IDs matching
+    this run's base-tree snapshot (``known_failures``, defaulting to the
+    workspace ``base_ut_failures.json`` recorded at kickoff by
     :func:`compute_base_ut_baseline`) are reported but never block the
     same way — run 38383045302 burned 5 attempts on failures the adapter
     proved pre-existing on the fresh-mode base tree.  Pass an explicit
@@ -1147,6 +1200,13 @@ def check_ut(repo: Path, vllm_path: str | Path | None = None,
     all_violations: list[str] = []
     baseline_violations: list[str] = []
     main_failed_nodes: list[str] = []
+    # Exception class per node as the MAIN lane reported it this round, used
+    # to decide whether a release-lane copy of the same (base-tree-known)
+    # node is the same failure or a new, release-only break.
+    main_failure_kinds: dict[str, set[str]] = {}
+    # Release-lane nodes exempted by the main snapshot (not by the release
+    # file) — counted in the detail so the reader can tell the two apart.
+    release_inherited: set[str] = set()
     # Failure-shaped tokens that were NOT one of this batch's targets (log
     # prose).  Reported once each; never a node, never a violation.
     ignored_targets: set[str] = set()
@@ -1352,9 +1412,28 @@ def check_ut(repo: Path, vllm_path: str | Path | None = None,
                     continue
                 if not vllm_version:
                     main_failed_nodes.append(token)
+                    main_failure_kinds.setdefault(token, set()).add(
+                        _failure_kind(line.strip()))
                     if _node_matches_baseline(token, main_baseline):
                         baseline_violations.append(v)
                         continue
+                elif (_release_inherits_main_baseline()
+                        and _node_matches_baseline(token, main_baseline)):
+                    # The base tree already fails this node on the main
+                    # lane.  Same failure kind (or an unparseable one) →
+                    # the release lane is re-reporting the same pre-existing
+                    # failure, not a release-only break.
+                    known = {k for k in (main_failure_kinds.get(token) or set())
+                             if k != "unknown"}
+                    kind = _failure_kind(line.strip())
+                    if not known or kind == "unknown" or kind in known:
+                        baseline_violations.append(v)
+                        release_inherited.add(token)
+                        continue
+                    ts_print(
+                        f"[pre_ci] ut: [{label}] {token} is in the base-tree "
+                        f"snapshot but fails differently here "
+                        f"({kind} vs {'/'.join(sorted(known))}) — blocking")
                 all_violations.append(v)
                 run_blocking += 1
             if res["exit"] != 0 and not res["timed_out"]:
@@ -1424,6 +1503,11 @@ def check_ut(repo: Path, vllm_path: str | Path | None = None,
             # "known baseline, not ours").
             baseline_note = (f"; {len(baseline_violations)} baseline-matched "
                              f"(not blocking)")
+            if release_inherited:
+                baseline_note = (
+                    f"; {len(baseline_violations)} baseline-matched "
+                    f"(not blocking; {len(release_inherited)} release-lane "
+                    f"failure(s) matched this run's main snapshot)")
             ts_print(f"\n[pre_ci] ut: {len(baseline_violations)} failure(s) "
                      f"matched the known baseline (not blocking):")
             for v in baseline_violations[:20]:

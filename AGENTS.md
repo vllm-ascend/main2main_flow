@@ -32,7 +32,8 @@ Both repos must be real git checkouts (or HTTPS URLs that will be cloned into `w
   - `baseline_rebase.py` — flow-owned rebase of the accumulated `main2main_baseline` onto upstream main (run #323: the workflow aborted a conflicting rebase silently and planned an 11-day range). Deterministic fast path, then `adapter-rebase` rounds with the conflict + both side diffs; guards: only conflicted files edited, no deletions, no markers, `.py` must parse, `.github/` limited to the two pin files, both pins must keep the baseline's values. Failure aborts the rebase and (strict, CI default) stops the run; non-strict continues fresh
   - `pre_ci_check.py` — per-step: version strings, temp files, format, broken imports (whole-tree module existence under `vllm_ascend/` + symbol checks against BOTH vllm trees: main + pinned release worktree; `MAIN2MAIN_BROKEN_IMPORTS_FULL=0` reverts to diff-only), maintainability; mypy (main 3.10/3.11/3.12 + release 3.10) and CPU-UT are recorded as `skipped`/`deferred` unless `MAIN2MAIN_PRE_CI_STATICS=1`; a missing release worktree emits a skipped `release_lane` entry instead of failing. mypy ignores `[import-untyped]`/`[import-not-found]` for the runtime-only extensions listed in `mypy_env_baseline.json` (`acl`, `hixl`, `vllm_ascend.vllm_ascend_C`) and says so in the detail — a missing `vllm.*` module always blocks (`MAIN2MAIN_MYPY_ENV_BASELINE=0` shows all)
   - `final_quality_gate.py` — push-time gate and, by default, the ONLY mypy/CPU-UT executor: format + mypy (both vllm trees) + `mypy-tests-imports` + `vllm-imports` (whole-tree `from vllm.X` module existence; always runs, even in a reduced round, because an upstream deletion lands on an UNCHANGED ascend file — run 47376794639) + CPU-UT (`ut_check.py`, main batch + release batch with `VLLM_VERSION=<tag>`, known-failure baseline allowlist; fake npu-smi). Parsed `FAILED`/`ERROR` lines are validated against the batch's own target list (`_valid_failure_target`): run 48621545587's main batch carried a caplog line shaped like `FAILED vllm.logger:kv_transfer.py`, it became a "failed node", the next reduced round targeted that non-existent path, pytest collected nothing (exit 4) and the round after fell back to the FULL 28-min batch. Accepts a reduced `scope` (failed checks only, UT narrowed to `failed_nodes`) followed by a mandatory full confirmation round; `harness_error`-only failures stop the fix loop. Fix rounds use a FRESH opencode session (`session_id=""`) and never inherit the run-long session; a `fatal_reason` adapter with an unchanged tree writes `adapter_unavailable` into `quality_gate.json` and stops instead of burning the remaining rounds on the same rejection
-  - `release_ut_baseline.json` — CPU-UT node IDs known to fail on the release lane independent of the current adaptation (never block; `MAIN2MAIN_RELEASE_UT_BASELINE=0` shows all). The per-run main-lane snapshot (`base_ut_failures.json`) does not cover the release batch, so release-only shapes (e.g. the engram `MagicMock` dtype cases from run 47376794639, and the image-level gaps from run 48621545587 — the release tree's `lmformatenforcer` import and the proxy worker-restart's uvicorn `probe` import) belong here. Run 48621545587 is the cautionary tale: those 5 nodes were the ONLY blockers left when the gate's last (budget-exhausting) full pass ran — all 5 main-lane twins had matched the per-run snapshot, so the reduced rounds never saw them
+  - `ut_namespace.py` — the CPU-UT batch's pytest plugin (`-p main2main_flow.scripts.utils.ut_namespace`): namespace-package shims that keep the ascend tree ahead of vllm's regular `examples/` package on the shared `PYTHONPATH`, plus the `FileHandler` log-dir guard (`MAIN2MAIN_UT_LOG_GUARD=0` disables): a deferred-open handler whose log directory a test deleted gets the directory re-created at open time instead of raising `FileNotFoundError` out of `emit` into an unrelated test (run 48709591650: 148 such nodes on both UT lanes)
+  - `release_ut_baseline.json` — CPU-UT node IDs known to fail on the release lane independent of the current adaptation (never block; `MAIN2MAIN_RELEASE_UT_BASELINE=0` shows all). The per-run main-lane snapshot (`base_ut_failures.json`) is now also consulted for the release lane — same node ID **and** the same exception kind the main lane reported in that round (`MAIN2MAIN_UT_RELEASE_INHERIT_MAIN=0` restores the old lane-strict rule) — so this file is for shapes the main lane does not fail at all, e.g. the engram `MagicMock` dtype cases from run 47376794639 and the image-level gaps from run 48621545587 (the release tree's `lmformatenforcer` import and the proxy worker-restart's uvicorn `probe` import). Run 48621545587 is the cautionary tale: those 5 nodes were the ONLY blockers left when the gate's last (budget-exhausting) full pass ran — all 5 main-lane twins had matched the per-run snapshot, so the reduced rounds never saw them
   - `mypy_env_baseline.json` — environment-shaped mypy noise allowlist (module names + the two import codes); consumed by `pre_ci_check._load_mypy_env_baseline` on every lane
   - `run_tests.py` — e2e test runner with two schedulers: `rolling` (default) dispatches a suite the moment enough cards are free and re-dispatches on every completion — no round barrier for idle cards to wait behind; dispatch priority is LPT (more cards, then longer estimate, first), or the caller's order under `preserve_order=True`. `rounds` is the legacy batch scheduler (`MAIN2MAIN_TEST_SCHEDULER=rounds` restores it). Device-overriding tests get an exclusive reserved window (their hardcoded physical 0..N-1); pair alignment still applies
   - `extended_e2e.py` — gate main-e2e case selection: the fixed curated `extended_e2e` policy key (runtime guards against allowlist drift/upstream skip_tests/`_310p` suites/missing files), the `MODE=full` tree-scan resolver (`tests/e2e/pull_request/**/test_*.py` minus `skip_tests`/fixed-set/`_310p`/blocklist), and import-closure tiering + estimated-time ordering
@@ -178,6 +179,31 @@ outcome lands in the UT `detail` plus `quality_gate.json`
 Node-exact `release_ut_baseline.json` entries stay necessary for failures no
 requirement can fix — the proxy `Could not import module "probe"` cases are a
 spawn-path problem, not a missing wheel.
+
+Run 48709591650 is why the release lane now also reads the per-run snapshot:
+4/4 steps adapted and 116 commits shipped to the working tree, then the gate
+lost the PR on 152 "new" release-lane failures whose node IDs were ALL in
+`base_ut_failures.json` (148 `FileNotFoundError` + 4 nodeless collection
+errors).  The cause was the log-handler class, not the adaptation: a
+`FileHandler(delay=True)` points at a test's `tempfile.mkdtemp` log dir, the
+test deletes it, and the next test that logs raises from `_open` (it is not
+routed through `handleError`), so whichever node logs first dies.  The main
+lane's copies matched the snapshot; the release lane's were "new" because
+`_node_matches_baseline` only ran for main-lane tokens, and the gate burned
+all 5 fix rounds rewriting 19 `tests/ut/**` files (the first rounds were a
+different trap: `MAIN2MAIN_UT_LANES_PARALLEL=1` put both lanes in one network
+namespace, so the proxy suite's fixed ports — 19001/19002/19080, `_kill_port`
+shells out to an absent `netstat`, `tcp://*:5557` — collided).  Two guards
+now exist: the release lane exempts a node the snapshot already fails on the
+main lane **while both lanes report the same exception kind**
+(`MAIN2MAIN_UT_RELEASE_INHERIT_MAIN=0` restores the lane-strict rule, so a
+release-only `TypeError`/`AttributeError` on an env-broken node still
+blocks), and the `ut_namespace` pytest plugin re-creates a deleted
+`FileHandler` log directory at open time (`MAIN2MAIN_UT_LOG_GUARD=0`).
+Note that a reduced round cannot stand in here: those 152 passed when the
+same nodes were re-run alone (192-node reduced batch) and only fail in the
+full 29.5k collection, which is exactly what the post-reduced confirmation
+pass runs.
 
 Two things make a full gate round affordable (run 48621545587 spent 3h48m
 in the gate, 28 min of it per full UT pass, with every NPU idle):
@@ -436,6 +462,8 @@ upstream CI stays the only test executor — the watcher runs no tests itself.
 | `MAIN2MAIN_BASELINE_REBASE_MAX_MIN` | Wall-clock budget for the baseline rebase adapter rounds in minutes (default: `45`). |
 | `MAIN2MAIN_BASELINE_MAIN_AHEAD` | `0` restores replaying the baseline when upstream main's vLLM pin is at or ahead of the baseline's (default: `1` — the branch is reset to upstream main and the run starts from main's pin, `mode=main_ahead`; identical pins count as ahead). The comparison runs in the vLLM checkout; an inconclusive one falls back to the replay. |
 | `MAIN2MAIN_RELEASE_UT_BASELINE` | `0` disables the `release_ut_baseline.json` allowlist — release-lane UT failures then block (default: `1`). |
+| `MAIN2MAIN_UT_RELEASE_INHERIT_MAIN` | `0` stops the release lane from exempting nodes this run's main-lane snapshot (`base_ut_failures.json`) already fails (default: `1` — exempted only while both lanes report the same exception kind, so a release-only contract break still blocks; run 48709591650 lost its PR on 152 release-lane copies of main's own baseline). |
+| `MAIN2MAIN_UT_LOG_GUARD` | `0` disables the `ut_namespace` plugin's `FileHandler` log-dir guard (default: `1` — a handler whose `delay=True` file lives in a test's deleted temp dir gets its directory re-created at open time instead of raising `FileNotFoundError` into an unrelated test). |
 | `MAIN2MAIN_BROKEN_IMPORTS_FULL` | `0` reverts the broken-import check to diff-only (default: `1` — every `from vllm.X` under `vllm_ascend/` is existence-checked, so an upstream deletion on an unchanged file is caught). |
 | `MAIN2MAIN_MYPY_ENV_BASELINE` | `0` disables the `mypy_env_baseline.json` allowlist (default: `1` — `[import-untyped]`/`[import-not-found]` for `acl`, `hixl`, `vllm_ascend.vllm_ascend_C` are reported but never block). |
 | `MAIN2MAIN_RUN_TESTS_REMOTE` | Run tests on a remote host via SSH (`user@host` or `env`). |

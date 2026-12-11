@@ -297,6 +297,78 @@ def test_check_ut_release_baseline_disabled_blocks(tmp_path, monkeypatch):
     assert any("test_a.py::test_b" in v for v in result["violations"])
 
 
+def test_failure_kind_names_the_exception():
+    assert (ut_check._failure_kind(
+        "FAILED tests/ut/x.py::t - FileNotFoundError: [Errno 2] gone")
+        == "FileNotFoundError")
+    assert (ut_check._failure_kind(
+        "ERROR tests/ut/x.py - ModuleNotFoundError: No module named 'y'")
+        == "ModuleNotFoundError")
+    assert (ut_check._failure_kind(
+        "FAILED tests/ut/x.py::t - assert b'done' in b''")
+        == "AssertionError")
+    assert ut_check._failure_kind("FAILED tests/ut/x.py::t") == "unknown"
+    assert ut_check._failure_kind(
+        "FAILED tests/ut/x.py::t - 3 != 4") == "unknown"
+
+
+def test_check_ut_release_lane_inherits_main_snapshot(tmp_path, monkeypatch):
+    """Run 48709591650: the release lane re-reported the main lane's own
+    base-tree failures (same node, same FileNotFoundError) as NEW — the gate
+    burned all 5 fix rounds on tests/ut and shipped no PR."""
+    fail_out = ("1 failed, 0 passed in 0.01s\n"
+                "FAILED tests/ut/test_a.py::test_b - FileNotFoundError: "
+                "[Errno 2] gone\n")
+    repo, vllm, release, seen = _dual_lane_setup(
+        tmp_path, monkeypatch,
+        {"main": fail_out, "main_rc": 1, "release": fail_out,
+         "release_rc": 1})
+    result = check_ut(repo, vllm_path=vllm, vllm_release_path=release,
+                      release_tag="0.28.0",
+                      known_failures={"tests/ut/test_a.py::test_b"})
+    assert result["violations"] == []
+    assert "main snapshot" in result["detail"]
+    # Still reported as a main-lane failure (the reduced scope needs it).
+    assert result["failed_nodes"] == ["tests/ut/test_a.py::test_b"]
+
+
+def test_check_ut_release_lane_different_failure_kind_blocks(tmp_path,
+                                                             monkeypatch):
+    """Inheritance must not mask a release-only contract break on a node the
+    base tree already fails for an environment reason."""
+    main_out = ("1 failed, 0 passed in 0.01s\n"
+                "FAILED tests/ut/test_a.py::test_b - FileNotFoundError: "
+                "[Errno 2] gone\n")
+    release_out = ("1 failed, 0 passed in 0.01s\n"
+                   "FAILED tests/ut/test_a.py::test_b - TypeError: "
+                   "unsupported operand\n")
+    repo, vllm, release, seen = _dual_lane_setup(
+        tmp_path, monkeypatch,
+        {"main": main_out, "main_rc": 1, "release": release_out,
+         "release_rc": 1})
+    result = check_ut(repo, vllm_path=vllm, vllm_release_path=release,
+                      release_tag="0.28.0",
+                      known_failures={"tests/ut/test_a.py::test_b"})
+    assert len(result["violations"]) == 1
+    assert "TypeError" in result["violations"][0]
+    assert "[0.28.0]" in result["violations"][0]
+
+
+def test_check_ut_release_inheritance_switch_restores_strict_lane(tmp_path,
+                                                                  monkeypatch):
+    fail_out = ("1 failed, 0 passed in 0.01s\n"
+                "FAILED tests/ut/test_a.py::test_b - FileNotFoundError\n")
+    repo, vllm, release, seen = _dual_lane_setup(
+        tmp_path, monkeypatch,
+        {"main": fail_out, "main_rc": 1, "release": fail_out,
+         "release_rc": 1})
+    monkeypatch.setenv("MAIN2MAIN_UT_RELEASE_INHERIT_MAIN", "0")
+    result = check_ut(repo, vllm_path=vllm, vllm_release_path=release,
+                      release_tag="0.28.0",
+                      known_failures={"tests/ut/test_a.py::test_b"})
+    assert any("test_a.py::test_b" in v for v in result["violations"])
+
+
 def test_check_ut_no_release_path_single_batch(tmp_path, monkeypatch):
     repo, vllm, release, seen = _dual_lane_setup(
         tmp_path, monkeypatch,
