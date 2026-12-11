@@ -10,6 +10,8 @@ a retry (the mechanism that actually made the system unusable).
 """
 import json
 import subprocess
+import threading
+from types import SimpleNamespace
 
 from main2main_flow.scripts.agent import opencode_adapter as oa
 
@@ -207,3 +209,97 @@ def test_build_prompt_empty_commits_path_skips_dispositions(tmp_path):
     assert "required when a per-step commit list exists" in prompt
     assert "An empty commit list" in prompt
     assert "{commits_path}" not in prompt  # every placeholder was substituted
+
+
+# --- no-edit watchdog (run 48621545587) -------------------------------------
+#
+# Gate round 4 made its 6 edits by 23:19 and then spent 45min on 133
+# read-only bash calls (ut_check semantics, reduced-scope probing, ...)
+# until the 60min wall cap killed it; round 5 redid the same edit in 3.6min
+# from a fresh session.  The stale checks cannot see this: progress events
+# keep flowing the whole time.  The watchdog only arms AFTER the session's
+# first tree edit, so a slow read-then-write start (the healthy rounds took
+# 1.6–10.6min to their first edit) is never touched.
+
+def test_no_edit_watchdog_default(monkeypatch):
+    monkeypatch.delenv("MAIN2MAIN_ADAPTER_NO_EDIT_MINUTES", raising=False)
+    assert oa._NO_EDIT_SECONDS == 15 * 60
+
+
+def test_mutation_event_detection():
+    def ev(tool):
+        return {"type": "tool_use", "part": {"tool": tool}}
+
+    assert oa._is_mutation_event(ev("edit"))
+    assert oa._is_mutation_event(ev("Write"))   # opencode casing varies
+    assert not oa._is_mutation_event(ev("read"))
+    assert not oa._is_mutation_event(ev("bash"))
+    # A text event mentioning "edit" is not an edit.
+    assert not oa._is_mutation_event(
+        {"type": "text", "part": {"tool": "edit"}})
+
+
+def test_no_progress_timeout_is_final(monkeypatch, tmp_path):
+    repo = _init_repo(tmp_path)
+    calls: list[int] = []
+
+    def fake_run_once(prompt, log_path, raw_path, stderr_path,
+                      session_id=None, model=None):
+        calls.append(1)
+        return (["json-event"], "no_progress_timeout", "sess-1", -9)
+
+    monkeypatch.setattr(oa, "_run_once", fake_run_once)
+    result = oa.run_opencode_adapter(_inputs(tmp_path, repo))
+
+    assert len(calls) == 1        # resuming would only buy more reading
+    # It ran and may have edited: not the "adapter never ran" fatal shape.
+    assert result.fatal_reason == ""
+
+
+class _FakeStdout:
+    """Iterator that yields canned JSONL then blocks like a live process."""
+
+    def __init__(self, lines):
+        self._lines = list(lines)
+        self._stopped = threading.Event()
+
+    def __iter__(self):
+        yield from self._lines
+        self._stopped.wait(30)
+
+    def stop(self):
+        self._stopped.set()
+
+
+class _FakeProc:
+    def __init__(self, lines):
+        self.stdout = _FakeStdout(lines)
+        self.stdin = None
+        self.returncode = -9
+
+    def kill(self):
+        self.stdout.stop()
+
+    def wait(self, timeout=None):
+        self.stdout.stop()
+        return self.returncode
+
+
+def test_run_once_kills_a_session_that_stops_editing(monkeypatch, tmp_path):
+    def line(tool):
+        return json.dumps({"type": "tool_use", "sessionID": "s",
+                           "part": {"tool": tool,
+                                    "state": {"status": "completed"}}}) + "\n"
+
+    proc = _FakeProc([line("edit"), line("read")])
+    monkeypatch.setattr(
+        oa.subprocess, "run",
+        lambda *a, **k: SimpleNamespace(stdout="--auto", stderr="",
+                                        returncode=0))
+    monkeypatch.setattr(oa.subprocess, "Popen", lambda *a, **k: proc)
+    monkeypatch.setattr(oa, "_NO_EDIT_SECONDS", 0.05)
+
+    _lines, reason, _sid, _rc, _api = oa._run_once(
+        "prompt", tmp_path / "opencode.log", None, None)
+
+    assert reason == "no_progress_timeout"

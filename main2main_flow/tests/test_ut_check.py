@@ -372,6 +372,39 @@ def test_check_ut_release_collection_error_parsed(tmp_path, monkeypatch):
     assert "No module named 'vllm.foo'" in v
 
 
+def test_check_ut_ignores_failure_shaped_log_prose(tmp_path, monkeypatch):
+    """Run 48621545587: a caplog line was parsed as a node, the gate narrowed
+    the next UT round onto it, pytest collected nothing (exit 4) and the round
+    after fell back to the FULL 28-min batch."""
+    fail_out = ("1 failed, 0 passed in 0.01s\n"
+                "FAILED tests/ut/test_a.py::test_b - AssertionError\n"
+                "FAILED vllm.logger:kv_transfer.py - logged during teardown\n")
+    repo, vllm, release, seen = _dual_lane_setup(
+        tmp_path, monkeypatch, {"main": fail_out, "main_rc": 1})
+    result = check_ut(repo, vllm_path=vllm)
+    assert result["failed_nodes"] == ["tests/ut/test_a.py::test_b"]
+    assert len(result["violations"]) == 1
+    # The prose line may still appear in the excerpt (context), but it is not
+    # the failure being reported.
+    assert result["violations"][0].splitlines()[0] == (
+        "[main] FAILED tests/ut/test_a.py::test_b - AssertionError")
+
+
+def test_check_ut_ignores_failures_from_files_it_did_not_run(tmp_path,
+                                                             monkeypatch):
+    """Provenance is the requested target list: a FAILED line naming a file
+    outside the batch is log prose, not a result of this run."""
+    fail_out = ("1 failed, 0 passed in 0.01s\n"
+                "FAILED tests/ut/test_other.py::test_x - AssertionError\n")
+    repo, vllm, release, seen = _dual_lane_setup(
+        tmp_path, monkeypatch, {"main": fail_out, "main_rc": 1})
+    result = check_ut(repo, vllm_path=vllm)
+    assert result["failed_nodes"] == []
+    # Never silently green: the non-zero exit is still reported as evidence.
+    assert result["violations"]
+    assert "test_other" in str(result["violations"])
+
+
 def test_check_ut_unparseable_fallback_prefers_exception_lines(
         tmp_path, monkeypatch):
     """No parseable lines at all → the fallback excerpt must come from the

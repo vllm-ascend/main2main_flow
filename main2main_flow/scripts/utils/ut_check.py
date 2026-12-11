@@ -629,6 +629,30 @@ def _node_matches_baseline(node: str, baseline: set[str]) -> bool:
     return node in baseline or node.split("::")[0] in baseline
 
 
+def _valid_failure_target(target: str, target_files: set[str]) -> bool:
+    """True when a FAILED/ERROR token names a file this batch asked for.
+
+    pytest's ``FAILED``/``ERROR`` lines are the only trustworthy node
+    source, but the batch output also carries captured logs (caplog,
+    logging handlers, warnings), so prose can reach the parser: run
+    48621545587's main batch printed ``FAILED vllm.logger:kv_transfer.py
+    ...`` from a log record.  The gate took it as a real node, narrowed the
+    next UT round onto that non-existent target, pytest collected nothing
+    (exit 4 → unparseable evidence), and the round after fell back to the
+    FULL 28-min batch — two wasted rounds for a line no test ever emitted.
+
+    Provenance is the requested target list, not the filesystem: a full
+    batch asks for ``tests/ut/**`` files, a reduced round asks for the
+    previous round's node IDs, and anything else cannot be a failure of
+    this run.
+    """
+    file_part = target.split("::", 1)[0].removeprefix("./")
+    if ":" in file_part:
+        # "module:attr.py" shapes come from log text, never from pytest.
+        return False
+    return file_part in target_files
+
+
 def _load_release_baseline() -> set[str]:
     """Known-failing release-lane UT node IDs (not adaptation-caused).
 
@@ -726,6 +750,10 @@ def check_ut(repo: Path, vllm_path: str | Path | None = None,
     # ``node_ids`` docstring for why it is never the final word.
     reduced = bool(node_ids)
     pytest_targets = list(node_ids) if node_ids else list(cpu_files)
+    # Files this batch actually asked pytest for — the provenance a parsed
+    # FAILED/ERROR line is validated against (see _valid_failure_target).
+    target_files = {t.split("::", 1)[0].removeprefix("./")
+                    for t in pytest_targets}
     if reduced:
         ts_print(f"[pre_ci] ut: REDUCED re-run — {len(pytest_targets)} "
                  f"node/file target(s) from the previous round (full batch "
@@ -785,6 +813,9 @@ def check_ut(repo: Path, vllm_path: str | Path | None = None,
     all_violations: list[str] = []
     baseline_violations: list[str] = []
     main_failed_nodes: list[str] = []
+    # Failure-shaped tokens that were NOT one of this batch's targets (log
+    # prose).  Reported once each; never a node, never a violation.
+    ignored_targets: set[str] = set()
     all_files_clean = True
     details: list[str] = []
     # Nodeless ERROR lines are collection errors ("ERROR tests/ut/x.py -
@@ -916,23 +947,34 @@ def check_ut(repo: Path, vllm_path: str | Path | None = None,
                 run_blocking = 0
                 for line in clean.splitlines():
                     m = failed_re.search(line.strip())
-                    if m and m.group(2) not in seen:
-                        seen.add(m.group(2))
-                        v = f"[{label}] {line.strip()}"
-                        ex = _failure_excerpt(clean, line.strip())
-                        if ex:
-                            v += "\n" + ex
-                        if vllm_version and m.group(2) in baseline:
+                    if not m:
+                        continue
+                    token = m.group(2)
+                    if not _valid_failure_target(token, target_files):
+                        if token not in ignored_targets:
+                            ignored_targets.add(token)
+                            ts_print(
+                                f"[pre_ci] ut: [{label}] ignoring a "
+                                f"failure-shaped line that is not one of this "
+                                f"batch's targets: {token}")
+                        continue
+                    if token in seen:
+                        continue
+                    seen.add(token)
+                    v = f"[{label}] {line.strip()}"
+                    ex = _failure_excerpt(clean, line.strip())
+                    if ex:
+                        v += "\n" + ex
+                    if vllm_version and token in baseline:
+                        baseline_violations.append(v)
+                        continue
+                    if not vllm_version:
+                        main_failed_nodes.append(token)
+                        if _node_matches_baseline(token, main_baseline):
                             baseline_violations.append(v)
                             continue
-                        if not vllm_version:
-                            main_failed_nodes.append(m.group(2))
-                            if _node_matches_baseline(m.group(2),
-                                                      main_baseline):
-                                baseline_violations.append(v)
-                                continue
-                        all_violations.append(v)
-                        run_blocking += 1
+                    all_violations.append(v)
+                    run_blocking += 1
                 if rr.returncode != 0:
                     if not seen:
                         all_files_clean = False

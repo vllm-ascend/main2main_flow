@@ -58,6 +58,24 @@ _STALE_SECONDS = 300
 # progress output while the model stalls for many minutes between events
 # (observed 26 min of non-event output in an adapter-qa session).
 _EVENT_STALE_SECONDS = 600
+# A session that has ALREADY edited the tree and then spends this long with
+# no further edit is reading/analysing, not fixing: gate round 4 of run
+# 48621545587 made its last edit at 23:19 and then spent 45min on 133
+# read-only bash calls until the 60min wall cap killed it — the next round
+# did the same work in 3.6min from a fresh session.  Every healthy round in
+# that run finished within 1.1min of its last edit, so 15min is a wide
+# margin on the shape worth keeping, and the watchdog never fires before
+# the first edit (a slow explore-then-write start is untouched).
+# MAIN2MAIN_ADAPTER_NO_EDIT_MINUTES=0 disables it.
+_NO_EDIT_MINUTES = int(os.environ.get(
+    "MAIN2MAIN_ADAPTER_NO_EDIT_MINUTES", "15"))
+_NO_EDIT_SECONDS = _NO_EDIT_MINUTES * 60
+# Tools that change the tree.  Only these reset the watchdog: a stream of
+# reads/greps is exactly the spinning shape it exists to catch, and review
+# roles (adapter-qa, shape reviews, description-fill) never edit at all, so
+# they can never trip it.
+_MUTATING_TOOLS = frozenset({"edit", "write", "patch", "multiedit",
+                            "apply_patch", "notebookedit"})
 _MAX_STALE_RETRIES = 3
 # How many times a context-limit rejection may drop the session and retry
 # with a fresh one.  ONE is enough: the continuation history is the poison,
@@ -353,6 +371,17 @@ def run_opencode_adapter(inputs: dict[str, Any],
                          "failure, not a failed adaptation", flush=True)
                 break
 
+            # A no-edit kill is final as well: the edits it made are real
+            # work, but resuming the same session only buys more reading
+            # (run 48621545587 round 4: 45min of read-only bash after its
+            # last edit).
+            if reason == "no_progress_timeout":
+                ts_print(f"\n[opencode] NO PROGRESS: no tree edit for "
+                         f"{_NO_EDIT_MINUTES}min after the session's first "
+                         f"edit — stopping; partial edits are kept for pre_ci "
+                         f"/ the next fix round", flush=True)
+                break
+
             # A session-budget kill is final: the retry loop must not re-enter
             # (that is how a "60min cap" became an 80min attempt-1 in run
             # 34018086282 — the kill's rc=-9 was retried as a hard failure).
@@ -442,7 +471,7 @@ def run_opencode_review(
 
 
 _StopReason = Literal["stale_timeout", "event_stale_timeout", "total_timeout",
-                      "context_limit", "fatal_api"]
+                      "no_progress_timeout", "context_limit", "fatal_api"]
 
 
 def _parse_api_error(ev: dict) -> dict | None:
@@ -566,6 +595,9 @@ def _run_once(
     deadline = time.monotonic() + _TIMEOUT_MINUTES * 60
     last_output_time = time.monotonic()
     last_event_time = time.monotonic()
+    # Set on the session's first tree edit; from then on a long edit-free
+    # stretch means the model is reading/analysing instead of fixing.
+    last_edit_time: float | None = None
     stop_reason: _StopReason | None = None
     extracted_sid = ""
     api_error: dict | None = None
@@ -593,6 +625,16 @@ def _run_once(
                     proc.kill()
                     stop_reason = "event_stale_timeout"
                     break
+                if (_NO_EDIT_SECONDS and last_edit_time is not None
+                        and now - last_edit_time > _NO_EDIT_SECONDS):
+                    ts_print(f"\n[opencode] NO-EDIT TIMEOUT "
+                             f"({_NO_EDIT_MINUTES}min without a tree edit "
+                             f"after the session's first edit) — the session "
+                             f"is reading/analysing, not fixing; killing "
+                             f"process", flush=True)
+                    proc.kill()
+                    stop_reason = "no_progress_timeout"
+                    break
                 continue
 
             if line is None:
@@ -609,6 +651,8 @@ def _run_once(
                     extracted_sid = ev.get("sessionID", "")
                 if ev.get("type"):
                     last_event_time = time.monotonic()
+                if _is_mutation_event(ev):
+                    last_edit_time = time.monotonic()
                 parsed = _parse_api_error(ev)
                 if parsed is not None:
                     api_error = parsed
@@ -666,6 +710,20 @@ _BUILTIN_TOOLS = frozenset({
 def _is_mcp_tool(tool: str) -> bool:
     """True if tool is an MCP server tool (not a built-in opencode tool)."""
     return tool not in _BUILTIN_TOOLS
+
+
+def _is_mutation_event(ev: dict) -> bool:
+    """True when a JSONL event is a tree-changing tool call.
+
+    Feeds the no-edit watchdog in ``_run_once``.  Tool names are normalised
+    to lower case because opencode has used both ``Edit`` and ``edit``
+    across releases; an unknown/new writing tool simply does not reset the
+    watchdog, which errs towards killing a session that only reads.
+    """
+    if ev.get("type") != "tool_use":
+        return False
+    part = ev.get("part") if isinstance(ev.get("part"), dict) else {}
+    return str(part.get("tool") or "").lower() in _MUTATING_TOOLS
 
 
 def _print_event(line: str, state: _EventState) -> None:
