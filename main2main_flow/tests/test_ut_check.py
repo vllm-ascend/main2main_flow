@@ -220,6 +220,9 @@ def _dual_lane_setup(tmp_path: Path, monkeypatch, outs_by_lane: dict):
                         lambda repo: ["tests/ut/test_a.py"])
     monkeypatch.setattr(ut_check, "_ensure_ut_venv",
                         lambda spec: (venv, str(py)))
+    # Deterministic call order: these assertions read seen[0]/seen[1] as
+    # main/release.  Concurrent lanes have their own test below.
+    monkeypatch.setenv("MAIN2MAIN_UT_LANES_PARALLEL", "0")
     seen: list[tuple[list, dict]] = []
 
     def _fake_run(cmd, **kwargs):
@@ -783,3 +786,257 @@ def test_check_ut_uses_venv_pytest_script(tmp_path, monkeypatch):
     assert cmd[0] == str(script)
     assert "main2main_flow.scripts.utils.ut_namespace" in cmd
     assert result["violations"] == []
+
+
+# --- contiguous sharding + concurrent lanes (run 48621545587) ---------------
+# A full lane is 822.85s (main) + 839.26s (release) at a uniform ~27.6 ms/test,
+# so the serial batch burned ~28 min per gate round with idle cores.  Shards
+# are CONTIGUOUS slices of the collection-ordered file list: a shard only ever
+# removes predecessors, so no test gains module state it does not see today.
+
+def test_split_targets_contiguous_and_complete():
+    targets = [f"tests/ut/t{i}.py" for i in range(7)]
+
+    chunks = ut_check._split_targets(targets, 3)
+
+    assert [len(c) for c in chunks] == [3, 2, 2]
+    assert [t for c in chunks for t in c] == targets   # order preserved
+    assert len({t for c in chunks for t in c}) == 7
+
+
+def test_split_targets_never_exceeds_target_count():
+    chunks = ut_check._split_targets(["a.py", "b.py"], 8)
+    assert chunks == [["a.py"], ["b.py"]]
+    assert ut_check._split_targets(["a.py"], 4) == [["a.py"]]
+    assert ut_check._split_targets([], 4) == [[]]
+
+
+def test_split_targets_single_shard_is_identity():
+    targets = ["tests/ut/a.py", "tests/ut/b.py"]
+    assert ut_check._split_targets(targets, 1) == [targets]
+
+
+def test_ut_shards_env_parsing(monkeypatch):
+    for raw, want in (("4", 4), ("0", 1), ("-2", 1), ("junk", 1)):
+        monkeypatch.setenv("MAIN2MAIN_UT_SHARDS", raw)
+        assert ut_check._ut_shards() == want
+    monkeypatch.delenv("MAIN2MAIN_UT_SHARDS")
+    assert ut_check._ut_shards() == 1
+
+
+def test_ut_job_workers_never_oversubscribes(monkeypatch):
+    monkeypatch.setattr(ut_check.os, "cpu_count", lambda: 4)
+    assert ut_check._ut_job_workers(8) == 3
+    assert ut_check._ut_job_workers(2) == 2
+    monkeypatch.setattr(ut_check.os, "cpu_count", lambda: 1)
+    assert ut_check._ut_job_workers(8) == 1
+
+
+def test_summarize_shards_sums_pytest_tallies():
+    got = ut_check._summarize_shards([
+        "7450 passed, 2 failed, 10 skipped in 400.00s",
+        "7449 passed, 1 failed, 5 skipped in 401.00s",
+    ])
+    assert got == "14899 passed, 3 failed, 15 skipped"
+
+
+def _shard_setup(tmp_path, monkeypatch, files, per_file,
+                 rc_by_file=None, timeout_files=None, shards=None,
+                 lanes_parallel="0"):
+    """Rig for the (lane, shard) fan-out: one fake pytest per shard."""
+    repo = tmp_path / "ascend"
+    repo.mkdir()
+    vllm = tmp_path / "vllm"
+    vllm.mkdir()
+    venv = tmp_path / "venv"
+    (venv / "bin").mkdir(parents=True)
+    py = venv / "bin" / "python"
+    py.write_text("")
+
+    monkeypatch.setattr(ut_check, "_collect_cpu_ut_files", lambda r: list(files))
+    monkeypatch.setattr(ut_check, "_ensure_ut_venv",
+                        lambda spec: (venv, str(py)))
+    # Concurrency is the point; do not let a small CI box serialize it.
+    monkeypatch.setattr(ut_check, "_ut_job_workers", lambda n: max(1, n))
+    monkeypatch.setenv("MAIN2MAIN_UT_LANES_PARALLEL", lanes_parallel)
+    if shards is None:
+        monkeypatch.delenv("MAIN2MAIN_UT_SHARDS", raising=False)
+    else:
+        monkeypatch.setenv("MAIN2MAIN_UT_SHARDS", str(shards))
+
+    seen: list[dict] = []
+
+    def _fake_run(cmd, **kwargs):
+        targets = [c for c in cmd if c.endswith(".py")]
+        if timeout_files and any(t in timeout_files for t in targets):
+            raise ut_check.subprocess.TimeoutExpired(cmd, kwargs.get("timeout"),
+                                                     output="partial\n")
+        seen.append({"targets": targets, "cmd": cmd,
+                     "timeout": kwargs.get("timeout"),
+                     "env": kwargs.get("env", {})})
+        out = "".join(per_file.get(t, "") for t in targets)
+        rc = 1 if any((rc_by_file or {}).get(t) for t in targets) else 0
+        return SimpleNamespace(returncode=rc, stdout=out, stderr="")
+
+    monkeypatch.setattr(ut_check.subprocess, "run", _fake_run)
+    return repo, vllm, venv, seen
+
+
+def test_check_ut_shards_split_contiguously_and_splice_log(tmp_path,
+                                                            monkeypatch):
+    files = [f"tests/ut/test_{c}.py" for c in "abcd"]
+    repo, vllm, venv, seen = _shard_setup(
+        tmp_path, monkeypatch, files,
+        {f: "1 passed in 0.01s\n" for f in files}, shards=2)
+
+    result = check_ut(repo, vllm_path=vllm)
+
+    assert result["violations"] == []
+    assert len(seen) == 2
+    assert seen[0]["targets"] == files[:2]
+    assert seen[1]["targets"] == files[2:]
+    assert "main: 2 passed across 2 shards" in result["detail"]
+    assert "2-process batch, contiguous shards" in result["detail"]
+
+    log_text = Path(result["log_path"]).read_text(encoding="utf-8")
+    assert log_text.startswith("# pre_ci UT full log")
+    # Deterministic splice: shard blocks in index order, never completion
+    # order (a thread pool finishes them in any order).
+    assert log_text.index("run: batch[s1/2]") < log_text.index(
+        "run: batch[s2/2]")
+    assert "##### [main] shard 2/2 #####" in log_text
+
+
+def test_check_ut_shard_provenance_is_per_shard(tmp_path, monkeypatch):
+    """A FAILED line naming ANOTHER shard's file is log prose, not a result.
+
+    The mirror image of the phantom-node bug: validating against the whole
+    batch's file list would let shard 2 re-report (or mis-attribute) a
+    failure that only shard 1 ran.
+    """
+    files = ["tests/ut/test_a.py", "tests/ut/test_b.py",
+             "tests/ut/test_c.py", "tests/ut/test_d.py"]
+    repo, vllm, venv, seen = _shard_setup(
+        tmp_path, monkeypatch, files,
+        {f: "1 passed in 0.01s\n" for f in files}, shards=2)
+    # Shard 2 (c, d) prints a failure line for shard 1's file.
+    def _fake_run(cmd, **kwargs):
+        targets = [c for c in cmd if c.endswith(".py")]
+        seen.append({"targets": targets})
+        if "tests/ut/test_c.py" in targets:
+            return SimpleNamespace(
+                returncode=0,
+                stdout=("1 passed in 0.01s\n"
+                        "FAILED tests/ut/test_a.py::test_a - teardown log\n"),
+                stderr="")
+        return SimpleNamespace(returncode=0, stdout="1 passed in 0.01s\n",
+                               stderr="")
+    monkeypatch.setattr(ut_check.subprocess, "run", _fake_run)
+
+    result = check_ut(repo, vllm_path=vllm)
+
+    assert result["violations"] == []
+    assert result["failed_nodes"] == []
+
+
+def test_check_ut_one_red_shard_fails_the_batch(tmp_path, monkeypatch):
+    files = ["tests/ut/test_a.py", "tests/ut/test_b.py",
+             "tests/ut/test_c.py", "tests/ut/test_d.py"]
+    outs = {f: "1 passed in 0.01s\n" for f in files}
+    outs["tests/ut/test_c.py"] = (
+        "0 passed, 1 failed in 0.9s\n"
+        "FAILED tests/ut/test_c.py::test_c - AssertionError: boom\n")
+    repo, vllm, venv, seen = _shard_setup(
+        tmp_path, monkeypatch, files, outs,
+        rc_by_file={"tests/ut/test_c.py": 1}, shards=2)
+
+    result = check_ut(repo, vllm_path=vllm)
+
+    assert len(result["violations"]) == 1
+    assert result["violations"][0].splitlines()[0] == (
+        "[main] FAILED tests/ut/test_c.py::test_c - AssertionError: boom")
+    assert result["failed_nodes"] == ["tests/ut/test_c.py::test_c"]
+
+
+def test_check_ut_timed_out_shard_blocks_but_does_not_stop_others(
+        tmp_path, monkeypatch):
+    files = ["tests/ut/test_a.py", "tests/ut/test_b.py",
+             "tests/ut/test_c.py", "tests/ut/test_d.py"]
+    repo, vllm, venv, seen = _shard_setup(
+        tmp_path, monkeypatch, files,
+        {f: "1 passed in 0.01s\n" for f in files},
+        timeout_files={"tests/ut/test_c.py"}, shards=2)
+
+    result = check_ut(repo, vllm_path=vllm)
+
+    # The hung shard is blocking evidence, not silence (the old serial code
+    # appended a detail line but returned violations=[] -> a green gate).
+    assert any("TIMEOUT(1200s)" in v for v in result["violations"])
+    # ... and the healthy shard still reported its tests.
+    assert "main/batch[s1/2]: 1 passed in 0.01s" in result["detail"]
+
+
+def test_check_ut_single_shard_log_is_legacy_shaped(tmp_path, monkeypatch):
+    repo, vllm, venv, seen = _shard_setup(
+        tmp_path, monkeypatch, ["tests/ut/test_a.py"],
+        {"tests/ut/test_a.py": "1 passed in 0.01s\n"})
+
+    result = check_ut(repo, vllm_path=vllm)
+
+    log_text = Path(result["log_path"]).read_text(encoding="utf-8")
+    assert log_text.startswith("# pre_ci UT full log\n# pytest cmd: ")
+    assert "===== run: batch (exit=0) =====" in log_text
+    assert "batch[s" not in log_text
+    assert "[main] shard" not in log_text
+    assert result["detail"].startswith(
+        "UT clean (1 files, single-process batch)")
+
+
+def test_check_ut_lanes_run_concurrently(tmp_path, monkeypatch):
+    """Default: the main and release batches overlap.
+
+    A barrier is the only positive proof of concurrency — serial execution
+    breaks it after the timeout and every shard reports a harness error.
+    """
+    import threading
+
+    repo = tmp_path / "ascend"
+    repo.mkdir()
+    vllm = tmp_path / "vllm"
+    vllm.mkdir()
+    release = tmp_path / "vllm-release"
+    release.mkdir()
+    venv = tmp_path / "venv"
+    (venv / "bin").mkdir(parents=True)
+    py = venv / "bin" / "python"
+    py.write_text("")
+
+    monkeypatch.setattr(ut_check, "_collect_cpu_ut_files",
+                        lambda r: ["tests/ut/test_a.py"])
+    monkeypatch.setattr(ut_check, "_ensure_ut_venv",
+                        lambda spec: (venv, str(py)))
+    monkeypatch.setattr(ut_check, "_ut_job_workers", lambda n: max(1, n))
+    monkeypatch.delenv("MAIN2MAIN_UT_LANES_PARALLEL", raising=False)
+    monkeypatch.delenv("MAIN2MAIN_UT_SHARDS", raising=False)
+    barrier = threading.Barrier(2)
+
+    def _fake_run(cmd, **kwargs):
+        barrier.wait(timeout=5)
+        return SimpleNamespace(returncode=0, stdout="1 passed in 0.01s\n",
+                               stderr="")
+
+    monkeypatch.setattr(ut_check.subprocess, "run", _fake_run)
+
+    result = check_ut(repo, vllm_path=vllm, vllm_release_path=release,
+                      release_tag="0.28.0")
+
+    assert result["violations"] == []
+    log_text = Path(result["log_path"]).read_text(encoding="utf-8")
+    assert "release-lane batch (VLLM_VERSION=0.28.0)" in log_text
+
+
+def test_ut_lanes_parallel_switch(monkeypatch):
+    monkeypatch.delenv("MAIN2MAIN_UT_LANES_PARALLEL", raising=False)
+    assert ut_check._ut_lanes_parallel() is True
+    monkeypatch.setenv("MAIN2MAIN_UT_LANES_PARALLEL", "0")
+    assert ut_check._ut_lanes_parallel() is False

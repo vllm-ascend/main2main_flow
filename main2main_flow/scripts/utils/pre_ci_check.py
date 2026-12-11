@@ -23,6 +23,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -480,7 +481,23 @@ def _mypy_base_dir() -> Path:
     return Path(env) if env else WORKSPACE_DIR / "mypy_venv"
 
 
+_MYPY_VENV_LOCK = threading.Lock()
+
+
 def _ensure_mypy_venv(target_numpy_spec: str) -> tuple[Path | None, str]:
+    """Create-or-reuse the persistent lint venv, serialized across threads.
+
+    The gate runs its two mypy passes concurrently (main + tests/examples),
+    so two callers can reach the create/rebuild path at once; without this
+    lock both would ``rmtree``/``venv`` the same directory and the loser
+    would lint against a half-built venv.
+    """
+    with _MYPY_VENV_LOCK:
+        return _ensure_mypy_venv_unlocked(target_numpy_spec)
+
+
+def _ensure_mypy_venv_unlocked(
+        target_numpy_spec: str) -> tuple[Path | None, str]:
     """Create-or-reuse the persistent lint venv; return (venv_dir, venv_python).
 
     Mirrors ut_check's _ensure_ut_venv: the venv lives across pre_ci

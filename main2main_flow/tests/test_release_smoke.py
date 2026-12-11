@@ -42,6 +42,13 @@ def _gate_flow(monkeypatch, tmp_path):
                         lambda **kw: (True, []))
     monkeypatch.setattr(flow_mod, "run_git", lambda *a, **k: "")
     monkeypatch.setattr(flow_mod, "run_git_bytes", lambda *a, **k: b"")
+    # tmp_path is not a git checkout, so the real shas are unreadable ("")
+    # and the gate would conservatively re-arm the wide e2e after every
+    # fix round — consuming its 4-attempt budget on a tree that never
+    # changed.  Model a readable tree instead (the unreadable case is
+    # covered by test_final_quality_gate.py).
+    monkeypatch.setattr(f, "_working_tree_diff_sha", lambda _p="": "tree-sha")
+    monkeypatch.setattr(f, "_e2e_coverage_sha", lambda _p="": "tree-sha")
     return f
 
 

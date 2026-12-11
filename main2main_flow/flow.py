@@ -156,6 +156,34 @@ def _pre_ci_statics_enabled() -> bool:
         "0", "false", "no", "off")
 
 
+# Paths whose content cannot change what an e2e run exercises.  A gate fix
+# that touches ONLY these cannot invalidate a green e2e verdict, so re-running
+# the 32-case wide set for it burns 20-40 min of NPU for nothing (run
+# 48621545587: all five static fix rounds edited tests/ut files only, and the
+# gate would have re-armed the whole e2e on the first one).  Deliberately
+# minimal: tests/e2e/** and examples/** stay IN the slice — the gate's own
+# e2e cases live under tests/e2e/ and some of them import examples/ — and so
+# does every conftest outside tests/ut/.
+_E2E_RUNTIME_EXCLUDES = (
+    ":(exclude)tests/ut/**",
+    ":(exclude)docs/**",
+    ":(exclude).github/**",
+    ":(exclude)*.md",
+)
+
+
+def _e2e_runtime_scope_enabled() -> bool:
+    """Whether an e2e verdict is invalidated only by runtime-path edits.
+
+    Default ON (2026-12-11).  ``MAIN2MAIN_E2E_RUNTIME_SCOPE=0`` restores the
+    pre-2026-12 rule (any working-tree edit re-arms the wide e2e), which is
+    the switch to flip when a fix that touched only tests/ut is suspected of
+    changing runtime behaviour.
+    """
+    return os.getenv("MAIN2MAIN_E2E_RUNTIME_SCOPE", "1").lower() not in (
+        "0", "false", "no", "off")
+
+
 def _resolve_test_cases() -> list[str] | None:
     """Merge test cases from env, allowlist, and blocklist.
 
@@ -1812,6 +1840,37 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
             return ""
         return hashlib.sha256(diff).hexdigest()
 
+    def _runtime_diff_sha(self, ascend_path: str) -> str:
+        """sha256 of the working-tree diff minus non-runtime paths.
+
+        Same basis as :meth:`_working_tree_diff_sha` (``git add -N .`` then a
+        raw-bytes ``git diff HEAD``) but with ``_E2E_RUNTIME_EXCLUDES``
+        carved out, so an edit confined to ``tests/ut/**``/docs/.github does
+        not change it.  Empty on git failure — callers MUST treat ``""`` as
+        "changed" (the conservative direction: one needless e2e beats
+        shipping a tree whose behaviour nobody re-verified).
+        """
+        try:
+            subprocess.run(["git", "add", "-N", "."], cwd=ascend_path,
+                           capture_output=True, check=True)
+            diff = run_git_bytes(ascend_path, "diff", "HEAD", "--", ".",
+                                 *_E2E_RUNTIME_EXCLUDES)
+        except Exception:  # noqa: BLE001
+            return ""
+        return hashlib.sha256(diff).hexdigest()
+
+    def _e2e_coverage_sha(self, ascend_path: str) -> str:
+        """sha identifying the tree an e2e verdict is a statement about.
+
+        Runtime-scoped by default (``MAIN2MAIN_E2E_RUNTIME_SCOPE=0`` restores
+        the full-tree sha).  Used both to decide whether a gate fix re-arms
+        the e2e and as the memo key that keeps an already-green tree from
+        being re-run.
+        """
+        if not _e2e_runtime_scope_enabled():
+            return self._working_tree_diff_sha(ascend_path)
+        return self._runtime_diff_sha(ascend_path)
+
     def _snapshot_untracked(self, ascend_path: str) -> set[str]:
         """Untracked paths present BEFORE an e2e run (quarantine baseline)."""
         if not ascend_path:
@@ -2017,7 +2076,19 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
         # Gate-e2e memoization (same tree-sha pattern as the smoke below):
         # a passed tree is not re-run until the tree changes.  A red tree
         # never memoizes — it breaks the gate (2026-10-15 ruling).
-        gate_e2e_passed_sha: str | None = None
+        #
+        # The key is the RUNTIME slice of the diff, not the whole tree: a
+        # fix confined to tests/ut/** cannot change engine behaviour, so it
+        # must neither re-arm the e2e nor invalidate a memo hit (run
+        # 48621545587's five static rounds edited 18 test files and would
+        # have queued 20-40 min of NPU per round).  ``None`` = no verdict
+        # yet (the last per-step e2e did not pass).
+        gate_e2e_covered_sha: str | None = (
+            None if need_regression_e2e
+            else self._e2e_coverage_sha(ascend_path))
+        # One-shot notice so a skipped re-run is explained in the log
+        # (silence would look like the fix was never verified).
+        e2e_scope_notice = False
         # Release-smoke memoization (same tree-sha pattern as the static
         # checks): a passed tree is not re-smoked until the tree changes;
         # a skipped round (no worktree, remote mode) also marks the tree
@@ -2140,8 +2211,23 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
             static_passed_sha = self._working_tree_diff_sha(ascend_path)
             if fixes_applied:
                 # Gate fixes edited the tree — confirm they didn't break
-                # functionality.
-                need_regression_e2e = True
+                # functionality.  Only a RUNTIME edit can: a fix confined to
+                # tests/ut/** (or docs/.github) leaves the engine exactly as
+                # the e2e already verified it, so the verdict still holds and
+                # re-running the 32-case set would just burn NPU.  An
+                # unreadable sha counts as changed (conservative).
+                cur_cov_sha = self._e2e_coverage_sha(ascend_path)
+                if not cur_cov_sha or cur_cov_sha != gate_e2e_covered_sha:
+                    need_regression_e2e = True
+                elif not e2e_scope_notice:
+                    e2e_scope_notice = True
+                    ts_print(
+                        "[final_quality_gate] gate fixes touched only "
+                        "non-runtime files (tests/ut/**, docs/, .github/, "
+                        "*.md) — the wide e2e verdict on this tree still "
+                        f"holds (runtime sha {cur_cov_sha[:12]}), not "
+                        "re-running it.  MAIN2MAIN_E2E_RUNTIME_SCOPE=0 "
+                        "re-arms on any edit.")
 
             if need_regression_e2e:
                 if not extended_e2e_enabled:
@@ -2163,6 +2249,8 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
                                 ts_print("[final_quality_gate] same-tree retry "
                                          "PASSED — flake absorbed, no revert")
                                 need_regression_e2e = False
+                                gate_e2e_covered_sha = self._e2e_coverage_sha(
+                                    ascend_path)
                             else:
                                 ts_print(f"[final_quality_gate] e2e regression is "
                                          f"deterministic - reverting gate fix "
@@ -2179,11 +2267,11 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
                             continue
                     need_regression_e2e = False
                 else:
-                    cur_sha = self._working_tree_diff_sha(ascend_path)
-                    if cur_sha == gate_e2e_passed_sha:
-                        # Same tree already green — don't re-run the wide
-                        # set on a memo hit (a smoke fix round re-arms the
-                        # regression e2e; only a tree change justifies
+                    cur_sha = self._e2e_coverage_sha(ascend_path)
+                    if cur_sha and cur_sha == gate_e2e_covered_sha:
+                        # Same RUNTIME tree already green — don't re-run the
+                        # wide set on a memo hit (a smoke fix round re-arms
+                        # the regression e2e; only a runtime change justifies
                         # another full entry).
                         need_regression_e2e = False
                     elif e2e_attempts_left <= 0:
@@ -2206,8 +2294,8 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
                                 verified = e2e.get("statics_verified_sha")
                                 if verified:
                                     static_passed_sha = verified
-                            gate_e2e_passed_sha = (
-                                self._working_tree_diff_sha(ascend_path))
+                            gate_e2e_covered_sha = (
+                                self._e2e_coverage_sha(ascend_path))
                         else:
                             # 2026-10-15 ruling: red e2e blocks the PR.
                             # inherited (root cause outside the diff),

@@ -784,6 +784,12 @@ def test_gate_loop_memoizes_passed_tree(monkeypatch, tmp_path):
     # After the gate e2e passes, a later re-armed regression e2e (a smoke
     # fix round re-arms it) is skipped while the tree is unchanged.
     f, smoke_calls = _loop_flow(monkeypatch, tmp_path)
+    # tmp_path is not a git checkout, so the real shas are unreadable ("")
+    # and the gate would conservatively re-arm the wide e2e on every fix
+    # round.  Model a readable, unchanged tree — that is what this test is
+    # about (the unreadable case is covered by test_final_quality_gate.py).
+    monkeypatch.setattr(f, "_working_tree_diff_sha", lambda _p="": "tree-sha")
+    monkeypatch.setattr(f, "_e2e_coverage_sha", lambda _p="": "tree-sha")
     e2e_calls: list[int] = []
     monkeypatch.setattr(f, "_run_gate_e2e",
                         lambda gate_dir: e2e_calls.append(1) or

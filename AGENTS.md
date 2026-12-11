@@ -157,6 +157,31 @@ with `VLLM_VERSION=<tag>` (release-lane failures matching
 release batch when the release lane produced the failure.
 `MAIN2MAIN_UT_GATE=0` disables UT in the gate.
 
+Two things make a full gate round affordable (run 48621545587 spent 3h48m
+in the gate, 28 min of it per full UT pass, with every NPU idle):
+
+* **the four read-only statics run concurrently** after `format` (which
+  must stay first: its `--fix` hooks rewrite the tree every other check
+  grades).  mypy, `mypy-tests-imports`, `vllm-imports` and UT only read the
+  tree and wait on subprocesses, so a round costs `max(mypy, ut)` instead
+  of the sum.  Both mypy passes use `fresh_cache=True` (`--no-incremental`)
+  and therefore share no cache dir; the only shared state is the persistent
+  lint venv, which `_ensure_mypy_venv` now serializes behind a module lock
+  and the gate pre-warms before the fan-out.
+  `MAIN2MAIN_GATE_PARALLEL_STATICS=0` restores the serial order.
+* **UT shards + parallel lanes**.  A lane is ~29.8k tests at a uniform
+  ~27.6 ms/test (822.85 s main + 839.26 s release), so `MAIN2MAIN_UT_SHARDS=N`
+  splits it into N **contiguous** chunks of the collection-ordered file
+  list (round-robin would move a module-level polluter ahead of its victims
+  in another process), each job keeps its OWN `target_files` provenance set,
+  and the per-job log parts are spliced in `(lane, shard)` order so the
+  transcript never depends on completion order.  `MAIN2MAIN_UT_SHARDS`
+  defaults to 1 (raise it after the equivalence run: same tree, 1 vs N,
+  compare `failed_nodes`); the main and release lanes overlap by default
+  (`MAIN2MAIN_UT_LANES_PARALLEL=0` serializes them).  A timed-out shard is
+  now a blocking violation — it used to append only a detail line and leave
+  `violations` empty, so a hung batch read as green.
+
 The gate also runs `vllm-imports` on EVERY round (reduced included): a
 whole-tree existence scan of every `from vllm.X` import under
 `vllm_ascend/`.  It exists because the diff-only per-step check cannot see
@@ -206,6 +231,18 @@ decision).  Trigger unchanged: the last step skipped/failed its per-step
 e2e, or gate fixes edited the tree.  The per-step set only proves the
 cases it contains (PR 16575 shipped green on pre_ci while upstream CI
 failed legs it never touched).
+
+"Edited the tree" is judged on the RUNTIME slice of the diff, not the whole
+tree (run 48621545587: five static fix rounds edited 18 `tests/ut/**` files
+and each one would have queued 20-40 min of NPU for a tree whose engine was
+byte-identical).  `_e2e_coverage_sha` excludes only `tests/ut/**`, `docs/**`,
+`.github/**` and `*.md`; `tests/e2e/**`, `examples/**` and every `conftest.py`
+outside `tests/ut/` stay IN the slice, because the e2e cases themselves live
+there and some import `examples/`.  The same sha is the e2e memo key, so a
+unit-test-only fix neither re-arms the wide set nor invalidates a green
+verdict; an unreadable sha counts as changed (conservative — one needless
+e2e beats shipping a tree nobody re-verified).  `MAIN2MAIN_E2E_RUNTIME_SCOPE=0`
+restores "any edit re-arms".
 
 Case source (`extended_e2e.py`): by default the FIXED curated
 `test_policy.json` `extended_e2e` key — 32 cases (19 one-card, 9 two-card,
@@ -363,6 +400,10 @@ upstream CI stays the only test executor — the watcher runs no tests itself.
 | `PR_DRAFT` | Create draft PR (default: `true`). |
 | `MAIN2MAIN_PRE_CI_STATICS` | `1` restores per-step mypy + CPU-UT (default: `0` — deferred to the final quality gate, recorded as `skipped`/`deferred`). |
 | `MAIN2MAIN_UT_GATE` | `0` disables UT in the final quality gate (default: `1`). With `PRE_CI_STATICS=0` this means UT runs nowhere — the gate prints a warning. |
+| `MAIN2MAIN_UT_SHARDS` | Contiguous shards per UT lane (default: `1` = the pre-2026-12 single-process batch, byte-compatible). A full lane is ~29.8k tests at a uniform ~27.6 ms/test, so `4` cuts a ~28 min pass to ~7 min; raise it only after the equivalence run on one tree (`failed_nodes` must match 1-vs-N). |
+| `MAIN2MAIN_UT_LANES_PARALLEL` | `0` serializes the main and release UT batches (default: `1` — they are separate processes over separate vllm trees, so overlapping them halves the lane wall clock; the switch to flip when bisecting a concurrency-shaped failure). |
+| `MAIN2MAIN_GATE_PARALLEL_STATICS` | `0` restores the serial `format → mypy → mypy-tests-imports → vllm-imports → ut` order in the gate (default: `1` — the four read-only checks run concurrently after `format`, so a round costs `max(mypy, ut)` instead of the sum). |
+| `MAIN2MAIN_E2E_RUNTIME_SCOPE` | `0` restores "any gate edit re-arms the wide e2e" (default: `1` — only a RUNTIME edit does; `tests/ut/**`, `docs/**`, `.github/**` and `*.md` are outside the slice, so a unit-test-only static fix keeps the e2e verdict and its memo hit). |
 | `MAIN2MAIN_GATE_CONFIRM_FULL` | `0` skips the full certification pass after a green REDUCED gate fix round (default: `1`; skipping it accepts that the un-rerun checks are unverified). |
 | `MAIN2MAIN_RELEASE_GATE` | `0` skips all release-lane validation: no release worktree use in pre_ci/gate (default: `1`; the worktree is still built). |
 | `MAIN2MAIN_BASELINE_REBASE_SHA` | Upstream main SHA the baseline must be rebased onto; set by `schedule_main2main.yaml` (fresh mode leaves it empty). Empty = no rebase (local CLI). |

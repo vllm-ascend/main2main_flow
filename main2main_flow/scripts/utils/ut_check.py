@@ -10,10 +10,12 @@ Key mechanisms:
   ``npu-smi info`` to decide whether to mock torch_npu.  A fake npu-smi
   (exit 1) forces the mock path even on an NPU runner, exactly like CI's
   CPU runner.
-- **Single-process batch**: ALL files in one pytest process (CI-aligned,
-  fast) in pytest's collection order — no per-file isolation list, which
-  would rot as upstream's tests evolve (see the order note in
-  _collect_cpu_ut_files and the polluter note in check_ut).
+- **Single-process-per-shard batch**: ALL files in one pytest process per
+  shard (CI-aligned, fast) in pytest's collection order — no per-file
+  isolation list, which would rot as upstream's tests evolve (see the order
+  note in _collect_cpu_ut_files and the polluter note in check_ut).  Shards
+  are contiguous slices of that order so no test gains a predecessor; the
+  per-test cost is uniform, so MAIN2MAIN_UT_SHARDS scales near-linearly.
 - **--continue-on-collection-errors**: one file failing to import no
   longer aborts the whole batch and masks every other test.
 - **ut_namespace plugin**: PYTHONPATH=<ascend>:<vllm> makes
@@ -31,6 +33,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from main2main_flow.scripts.utils.utils import (
@@ -512,11 +515,24 @@ def _swap_pure_cpu_build_info(repo: Path) -> tuple[Path | None, str | None]:
         ts_print(f"[pre_ci] ut: {info} has no __device_type__ line — "
                  "grading the tree's own build profile")
         return None, None
-    info.write_text(
+    _atomic_write(
+        info,
         _BUILD_INFO_DEVICE_TYPE_RE.sub(
-            lambda m: m.group(1) + repr(_PURE_CPU_DEVICE_TYPE), original),
-        encoding="utf-8")
+            lambda m: m.group(1) + repr(_PURE_CPU_DEVICE_TYPE), original))
     return info, original
+
+
+def _atomic_write(path: Path, text: str) -> None:
+    """Replace ``path`` in one rename so a concurrent reader never sees half.
+
+    The gate runs this swap CONCURRENTLY with mypy / vllm-imports, which read
+    the same ``vllm_ascend/_build_info.py``; a plain ``write_text`` truncates
+    first, so a reader could parse a torn file and report a syntax error the
+    tree does not have.
+    """
+    tmp = path.with_name(path.name + f".m2m-{os.getpid()}.tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
 
 
 def _restore_build_info(info: Path | None, original: str | None) -> None:
@@ -524,7 +540,7 @@ def _restore_build_info(info: Path | None, original: str | None) -> None:
     if info is None or original is None:
         return
     try:
-        info.write_text(original, encoding="utf-8")
+        _atomic_write(info, original)
         ts_print("[pre_ci] ut: restored the tree's own _build_info "
                  "(e2e lanes keep their build profile)")
     except OSError as exc:
@@ -675,6 +691,174 @@ def _load_release_baseline() -> set[str]:
         return set()
 
 
+def _ut_shards() -> int:
+    """Contiguous shards per lane (``MAIN2MAIN_UT_SHARDS``, default 1).
+
+    Default 1 keeps the certification identical to the pre-2026-12
+    single-process batch; raise it after the equivalence run (same tree,
+    shards=1 vs shards=N, compare ``failed_nodes``).  A full lane is ~29.8k
+    tests at ~27.6 ms/test — a UNIFORM fixed cost, so sharding across idle
+    cores scales almost linearly (run 48621545587: 822.85s main + 839.26s
+    release).
+    """
+    raw = os.environ.get("MAIN2MAIN_UT_SHARDS", "1").strip()
+    try:
+        n = int(raw)
+    except ValueError:
+        ts_print(f"[pre_ci] ut: ignoring MAIN2MAIN_UT_SHARDS={raw!r} "
+                 f"(not an integer)")
+        return 1
+    return max(1, n)
+
+
+def _ut_lanes_parallel() -> bool:
+    """Whether the main and release batches run at the same time.
+
+    Default ON: they are separate processes over separate vllm trees with
+    their own ``VLLM_VERSION``, so serializing them only doubled the wall
+    clock.  ``MAIN2MAIN_UT_LANES_PARALLEL=0`` restores the serial order — the
+    switch to flip when bisecting a concurrency-shaped failure.
+    """
+    return os.environ.get(
+        "MAIN2MAIN_UT_LANES_PARALLEL", "1").lower() not in (
+            "0", "false", "no", "off")
+
+
+def _split_targets(targets: list[str], shards: int) -> list[list[str]]:
+    """Split ``targets`` into ``shards`` CONTIGUOUS chunks.
+
+    Contiguous, never round-robin.  The list is already in pytest's
+    collection order, and that order is what keeps the known module-level
+    polluters (test_vocab_parallel_embedding.py's parallel_state MagicMocks,
+    test_batch_invariant.py's global torch.library.Library, test_logger.py's
+    handler bound to a deleted TemporaryDirectory) BEHIND the tests they used
+    to break.  A contiguous slice only ever REMOVES predecessors, so every
+    test keeps a subset of the state it sees today; round-robin would move a
+    polluter ahead of victims in another process (the 371-violation cascade
+    of run 38405850804).
+    """
+    if shards <= 1 or len(targets) <= 1:
+        return [list(targets)]
+    shards = min(shards, len(targets))
+    base, extra = divmod(len(targets), shards)
+    chunks: list[list[str]] = []
+    start = 0
+    for i in range(shards):
+        size = base + (1 if i < extra else 0)
+        chunks.append(list(targets[start:start + size]))
+        start += size
+    return chunks
+
+
+def _ut_job_workers(jobs: int) -> int:
+    """Concurrency cap for the fan-out (never oversubscribe the box)."""
+    cores = os.cpu_count() or 1
+    return max(1, min(jobs, max(1, cores - 1)))
+
+
+def _summarize_shards(summaries: list[str]) -> str:
+    """Sum pytest's per-shard tallies into one lane total.
+
+    Each shard's summary line covers only its own slice ("7450 passed"), so
+    the lane would look like it ran a quarter of its 29.8k tests.  Used for
+    the log/detail line only — the blocking decision stays per shard.
+    """
+    totals: dict[str, int] = {}
+    for s in summaries:
+        for m in re.finditer(
+                r"(\d+) (passed|failed|skipped|error|errors|xfailed|xpassed|"
+                r"deselected|warning|warnings)", s):
+            totals[m.group(2)] = totals.get(m.group(2), 0) + int(m.group(1))
+    if not totals:
+        return ""
+    order = ("passed", "failed", "error", "errors", "skipped", "xfailed",
+             "xpassed")
+    parts = [f"{totals[k]} {k}" for k in order if totals.get(k)]
+    parts += [f"{n} {k}" for k, n in totals.items()
+              if k not in order and n]
+    return ", ".join(parts)
+
+
+def _run_batch_job(job: dict) -> dict:
+    """Run ONE (lane, shard) pytest batch.  Never raises.
+
+    Returns the job enriched with the batch output, exit code, timeout flag,
+    its OWN ``target_files`` provenance set and the env pieces the log header
+    needs.  The provenance set must be per-shard: validating a parsed
+    FAILED/ERROR line against the whole batch's files would silently discard
+    another shard's genuine failure — the mirror image of the phantom-node
+    bug (run 48621545587).
+    """
+    env = _build_ut_env(job["repo"], Path(job["vllm_tree"]),
+                        job["fake_bin_dir"])
+    if job["vllm_version"]:
+        # A raw git worktree has no installed vllm metadata, so
+        # vllm_ascend.utils.vllm_version_is cannot infer the lane from
+        # __version__ — VLLM_VERSION forces release guards to resolve the
+        # way CI's release leg does.
+        env["VLLM_VERSION"] = job["vllm_version"]
+    if job["multi"]:
+        # N concurrent pytest processes on one box: let each own a single
+        # BLAS/OpenMP worker instead of every process spawning cpu_count.
+        for key in ("OMP_NUM_THREADS", "MKL_NUM_THREADS",
+                    "OPENBLAS_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
+            env[key] = "1"
+    cmd = [*job["pytest_cmd"], "-q", "--tb=short", "--no-header",
+           # --continue-on-collection-errors: a single file that fails to
+           # import (e.g. an env-specific ModuleNotFoundError) must NOT abort
+           # the batch and mask every other test (run 31563761175: sfa_pd_rd2h
+           # collection error hid 8 real regressions that PR CI then exposed).
+           # -p ut_namespace: PYTHONPATH=<ascend>:<vllm> makes vllm's regular
+           # examples/ package shadow ascend's namespace examples/ —
+           # pre-register the ascend dir so the batch matches real CI.
+           "--continue-on-collection-errors",
+           "-p", "main2main_flow.scripts.utils.ut_namespace",
+           *job["targets"], "-k", job["exclude_expr"]]
+    out = ""
+    code = -1
+    timed_out = False
+    ts_print(f"\n[pre_ci] ut: === batch [{job['label']}/{job['run_name']}] "
+             f"PYTHONPATH={env.get('PYTHONPATH', '')} ===")
+    try:
+        rr = subprocess.run(
+            cmd, cwd=str(job["repo"]), capture_output=True, text=True,
+            env=env, timeout=job["timeout"],
+        )
+        out = strip_ansi(rr.stdout + rr.stderr)
+        code = rr.returncode
+    except subprocess.TimeoutExpired as exc:
+        timed_out = True
+        partial = exc.stdout or ""
+        if isinstance(partial, bytes):
+            partial = partial.decode("utf-8", "replace")
+        out = strip_ansi(partial)
+    except Exception as exc:  # noqa: BLE001 — one shard must not kill others
+        out = f"harness error: {exc}"
+    # Each job owns its own log part: concurrent jobs appending to one file
+    # would interleave tracebacks, and the spliced log must stay byte-stable
+    # regardless of which shard finished first.
+    env_header = (
+        f"# pytest cmd: {' '.join(cmd)}\n"
+        f"# repo: {Path(job['repo']).resolve()}\n"
+        f"# vllm: {Path(job['vllm_tree']).resolve()}\n"
+        f"# PYTHONPATH: {env.get('PYTHONPATH', '')}\n")
+    part = Path(job["part_path"])
+    try:
+        part.write_text(
+            f"{job['header']}{env_header}"
+            f"\n===== run: {job['run_name']} (exit={code}) =====\n{out}",
+            encoding="utf-8")
+    except OSError as exc:  # noqa: BLE001 — a log write must not gate UT
+        ts_print(f"[pre_ci] ut: could not write {part}: {exc}")
+    return {
+        **job,
+        "exit": code,
+        "timed_out": timed_out,
+        "target_files": {t.split("::", 1)[0].removeprefix("./")
+                         for t in job["targets"]},
+    }
+
+
 def check_ut(repo: Path, vllm_path: str | Path | None = None,
              vllm_release_path: str | Path | None = None,
              release_tag: str = "",
@@ -685,9 +869,11 @@ def check_ut(repo: Path, vllm_path: str | Path | None = None,
 
     Runs the same CPU-routed tests/ut/* files as CI's CPU runner
     (linux-amd64-cpu-8-hk), but on whatever machine main2main runs on.
-    Mirrors vllm-ascend's ``run_selected_tests.sh`` cpu-ut batch: ALL
-    files in ONE pytest process (CI runs 2044 tests in ~44s; per-file
-    subprocess isolation cost ~5 min per version).
+    Mirrors vllm-ascend's ``run_selected_tests.sh`` cpu-ut batch: ALL files
+    in ONE pytest process per lane (CI runs 2044 tests in ~44s; per-file
+    subprocess isolation cost ~5 min per version).  ``MAIN2MAIN_UT_SHARDS``
+    splits a lane into contiguous chunks that run concurrently — same
+    collection order, fewer predecessors per test.
 
     Runs the batch against the target main vllm checkout (``vllm_path``).
     When ``vllm_release_path`` (a worktree of the pinned release tag) and
@@ -750,10 +936,6 @@ def check_ut(repo: Path, vllm_path: str | Path | None = None,
     # ``node_ids`` docstring for why it is never the final word.
     reduced = bool(node_ids)
     pytest_targets = list(node_ids) if node_ids else list(cpu_files)
-    # Files this batch actually asked pytest for — the provenance a parsed
-    # FAILED/ERROR line is validated against (see _valid_failure_target).
-    target_files = {t.split("::", 1)[0].removeprefix("./")
-                    for t in pytest_targets}
     if reduced:
         ts_print(f"[pre_ci] ut: REDUCED re-run — {len(pytest_targets)} "
                  f"node/file target(s) from the previous round (full batch "
@@ -833,21 +1015,27 @@ def check_ut(repo: Path, vllm_path: str | Path | None = None,
     main_baseline = (known_failures if known_failures is not None
                      else _load_main_baseline())
 
-    # One pytest process over ALL CPU-UT files — exactly upstream's
-    # cpu-UT lane shape, so no per-file list can rot as upstream's tests
-    # evolve.  In pytest's collection order (which the batch now uses)
-    # the known module-level polluters cannot bite their victims:
-    # test_vocab_parallel_embedding.py leaks parallel_state MagicMocks
-    # at module scope and test_batch_invariant.py a global
-    # torch.library.Library, but both sort AFTER the ops/ files they
+    # One pytest process PER SHARD over the CPU-UT files — upstream's cpu-UT
+    # lane shape, so no per-file list can rot as upstream's tests evolve.
+    # In pytest's collection order the known module-level polluters cannot
+    # bite their victims: test_vocab_parallel_embedding.py leaks
+    # parallel_state MagicMocks at module scope and test_batch_invariant.py a
+    # global torch.library.Library, but both sort AFTER the ops/ files they
     # used to break (test_gdn_layerwise_kv / test_linear), and the
-    # upstream-recipe control lane has been single-process green on the
-    # same trees (parity runs 38416535777 / 38497619728: only W4A8, a
-    # build-profile artifact, ever failed there).  The per-file
-    # isolation this replaced was an os.walk-order-era guard (root
-    # files ran before subdirs, polluters before victims — run
-    # 38405850804's 371-violation cascade); the order fix removed its
-    # reason, and a hardcoded filename list is a maintenance trap.
+    # upstream-recipe control lane has been single-process green on the same
+    # trees (parity runs 38416535777 / 38497619728: only W4A8, a
+    # build-profile artifact, ever failed there).  The per-file isolation
+    # this replaced was an os.walk-order-era guard (root files ran before
+    # subdirs, polluters before victims — run 38405850804's 371-violation
+    # cascade); the order fix removed its reason, and a hardcoded filename
+    # list is a maintenance trap.
+    #
+    # Sharding keeps that reasoning intact: _split_targets cuts CONTIGUOUS
+    # slices, so a shard only ever REMOVES predecessors — every test sees a
+    # subset of the module state it sees today (round-robin would move a
+    # polluter ahead of its victims in another process).  The per-test cost
+    # is uniform (~27.6 ms; run 48621545587: 822.85 s main + 839.26 s
+    # release), so the fan-out scales near-linearly on idle cores.
 
     # (label, vllm tree for this batch, VLLM_VERSION value or "").  The
     # release tuple is appended only when both the worktree and the tag
@@ -858,8 +1046,66 @@ def check_ut(repo: Path, vllm_path: str | Path | None = None,
         versions.append((rel_ver, Path(vllm_release_path), rel_ver))
         _install_missing_release_requirements(venv_python, Path(vllm_release_path))
 
+    # A reduced run is a handful of node IDs: splitting it would only add
+    # process startups and re-imports.
+    chunks = _split_targets(pytest_targets, 1 if reduced else _ut_shards())
+    shard_count = len(chunks)
+    # A reduced run's budget is 10 min (a hung import must not burn the
+    # gate); a FULL shard keeps the batch's 20 min — the shards run
+    # concurrently, so one slow shard must not be cut short by its siblings.
+    ut_timeout = 600 if reduced else 1200
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+
+    jobs: list[dict] = []
+    for label, batch_vllm, vllm_version in versions:
+        lane_exclude = f"not {_BALANCE_TAG_BODY_TEST}"
+        if vllm_version:
+            # test_vllm_version_is unit-tests the VLLM_VERSION env fallback
+            # with a mocked env; the release batch sets VLLM_VERSION for
+            # real, so the fallback path is unreachable and the test fails
+            # for env reasons only.
+            lane_exclude += " and not test_vllm_version_is"
+        for idx, chunk in enumerate(chunks):
+            run_name = ("batch" if shard_count == 1
+                        else f"batch[s{idx + 1}/{shard_count}]")
+            if vllm_version:
+                # Both lanes land in the SAME ut_full.log under labeled
+                # headers — fix mode greps one file for either lane.
+                tag = (f"[{label}] release-lane batch "
+                       f"(VLLM_VERSION={vllm_version})")
+                if shard_count > 1:
+                    tag += f" shard {idx + 1}/{shard_count}"
+                header = f"\n##### {tag} #####\n"
+            elif idx == 0:
+                # First main-lane block keeps the file banner the
+                # single-process batch wrote.
+                header = "# pre_ci UT full log\n"
+            else:
+                header = (f"\n##### [main] shard {idx + 1}/{shard_count} "
+                          f"#####\n")
+            jobs.append({
+                "label": label,
+                "shard": idx,
+                "run_name": run_name,
+                "repo": repo,
+                "vllm_tree": batch_vllm,
+                "vllm_version": vllm_version,
+                "fake_bin_dir": fake_bin_dir,
+                "pytest_cmd": pytest_cmd,
+                "targets": chunk,
+                "exclude_expr": lane_exclude,
+                "timeout": ut_timeout,
+                "multi": False,       # set once the concurrency is known
+                "header": header,
+                # Per-job log part, spliced in (lane, shard) order after the
+                # fan-out so the final log never depends on completion order.
+                "part_path": log_path.parent / (
+                    f".{log_path.name}."
+                    f"{re.sub(r'[^0-9A-Za-z_.-]', '_', label)}.{idx}.part"),
+            })
+
     try:
-        # Swap INSIDE the try: any raise between here and the loop (or in
+        # Swap INSIDE the try: any raise between here and the fan-out (or in
         # it) still reaches the finally and restores the install's bytes.
         build_info, build_info_original = _swap_pure_cpu_build_info(repo)
         if build_info is not None:
@@ -869,128 +1115,131 @@ def check_ut(repo: Path, vllm_path: str | Path | None = None,
                      f"default; restored after the batch); set "
                      f"MAIN2MAIN_UT_PURE_CPU=0 to grade the tree's own "
                      f"profile")
-        for label, batch_vllm, vllm_version in versions:
-            env = _build_ut_env(repo, batch_vllm, fake_bin_dir)
-            if vllm_version:
-                # A raw git worktree has no installed vllm metadata, so
-                # vllm_ascend.utils.vllm_version_is cannot infer the lane
-                # from __version__ — VLLM_VERSION forces release guards to
-                # resolve the way CI's release leg does.
-                env["VLLM_VERSION"] = vllm_version
+        for label, _batch_vllm, _ver in versions:
             ts_print(f"[pre_ci] ut: [{label}] pure-CPU env "
                      f"(ASCEND_RT_VISIBLE_DEVICES='')")
+        if len(jobs) > 1:
+            ts_print(f"[pre_ci] ut: {len(jobs)} pytest job(s) — "
+                     f"{len(versions)} lane(s) x {shard_count} shard(s)")
 
-            ts_print(f"\n[pre_ci] ut: === batch [{label}] "
-                     f"PYTHONPATH={env['PYTHONPATH']} ===")
-
-            log_path.parent.mkdir(parents=True, exist_ok=True)
-            env_header = (
-                f"# pytest cmd: {' '.join(pytest_cmd)}\n"
-                f"# repo: {repo.resolve()}\n"
-                f"# vllm: {batch_vllm.resolve()}\n"
-                f"# PYTHONPATH: {env['PYTHONPATH']}\n")
-            if vllm_version:
-                # Both lanes append to the SAME ut_full.log under labeled
-                # headers — fix mode greps one file for either lane.
-                with log_path.open("a", encoding="utf-8") as lf:
-                    lf.write(f"\n##### [{label}] release-lane batch "
-                             f"(VLLM_VERSION={vllm_version}) #####\n")
-                    lf.write(env_header)
+        # Lanes are independent processes over different vllm trees; only
+        # MAIN2MAIN_UT_LANES_PARALLEL=0 keeps them strictly serialized (the
+        # switch to flip when bisecting a concurrency-shaped failure).
+        if _ut_lanes_parallel():
+            groups = [jobs]
+        else:
+            groups = [[j for j in jobs if j["label"] == label]
+                      for label, _v, _ver in versions]
+        results: list[dict] = []
+        for group in groups:
+            workers = _ut_job_workers(len(group))
+            if workers > 1:
+                # N pytest processes on one box: let each own a single
+                # BLAS/OpenMP worker instead of every process spawning
+                # cpu_count threads.
+                for j in group:
+                    j["multi"] = True
+                with ThreadPoolExecutor(max_workers=workers) as pool:
+                    group_results = list(pool.map(_run_batch_job, group))
             else:
-                log_path.write_text("# pre_ci UT full log\n" + env_header,
-                                    encoding="utf-8")
+                group_results = [_run_batch_job(j) for j in group]
+            results.extend(group_results)
 
-            exclude_expr = f"not {_BALANCE_TAG_BODY_TEST}"
-            if vllm_version:
-                # test_vllm_version_is unit-tests the VLLM_VERSION env
-                # fallback with a mocked env; the release batch sets
-                # VLLM_VERSION for real, so the fallback path is
-                # unreachable and the test fails for env reasons only.
-                exclude_expr += " and not test_vllm_version_is"
+        # Deterministic log: concatenate the per-job parts in (lane, shard)
+        # order, NOT in completion order.
+        lane_order = {label: i for i, (label, _v, _ver) in enumerate(versions)}
+        results.sort(key=lambda r: (lane_order[r["label"]], r["shard"]))
+        lane_summaries: dict[str, list[str]] = {}
 
-            runs: list[tuple[str, subprocess.CompletedProcess]] = []
-            # A reduced run targets a handful of nodes; 20 min is the full
-            # batch's budget and would let a hung import burn the gate.
-            ut_timeout = 600 if reduced else 1200
-            try:
-                # --continue-on-collection-errors: a single file that fails
-                # to import (e.g. an env-specific ModuleNotFoundError) must
-                # NOT abort the whole batch and mask every other test —
-                # the batch is one pytest process for all files (run
-                # 31563761175: sfa_pd_rd2h collection error hid 8 real
-                # regressions that PR CI then exposed).
-                # -p ut_namespace: PYTHONPATH=<ascend>:<vllm>
-                # makes vllm's regular examples/ package shadow ascend's
-                # namespace examples/ — pre-register the ascend dir so the
-                # batch matches real CI (vllm installed, no examples/ on
-                # sys.path).
-                rr = subprocess.run(
-                    [*pytest_cmd, "-q", "--tb=short", "--no-header",
-                     "--continue-on-collection-errors",
-                     "-p", "main2main_flow.scripts.utils.ut_namespace",
-                     *pytest_targets, "-k", exclude_expr],
-                    cwd=str(repo), capture_output=True, text=True,
-                    env=env, timeout=ut_timeout,
-                )
-                runs.append(("batch", rr))
-            except subprocess.TimeoutExpired:
-                ts_print(f"[pre_ci] ut: [{label}] batch TIMEOUT({ut_timeout}s)")
+        def _consume(res: dict, clean: str) -> None:
+            nonlocal all_files_clean
+            label = res["label"]
+            name = res["run_name"]
+            vllm_version = res["vllm_version"]
+            target_files = res["target_files"]
+            if res["timed_out"]:
+                # A batch that never finished is not certified — silence was
+                # the old behaviour and it let a hung shard read as clean.
                 all_files_clean = False
-                details.append(f"{label}/batch: TIMEOUT({ut_timeout}s)")
-
-            for name, rr in runs:
-                clean = strip_ansi(rr.stdout + rr.stderr)
-                with log_path.open("a", encoding="utf-8") as lf:
-                    lf.write(f"\n===== run: {name} (exit={rr.returncode}) =====\n")
-                    lf.write(clean)
-                seen: set[str] = set()
-                run_blocking = 0
-                for line in clean.splitlines():
-                    m = failed_re.search(line.strip())
-                    if not m:
-                        continue
-                    token = m.group(2)
-                    if not _valid_failure_target(token, target_files):
-                        if token not in ignored_targets:
-                            ignored_targets.add(token)
-                            ts_print(
-                                f"[pre_ci] ut: [{label}] ignoring a "
-                                f"failure-shaped line that is not one of this "
-                                f"batch's targets: {token}")
-                        continue
-                    if token in seen:
-                        continue
-                    seen.add(token)
-                    v = f"[{label}] {line.strip()}"
-                    ex = _failure_excerpt(clean, line.strip())
-                    if ex:
-                        v += "\n" + ex
-                    if vllm_version and token in baseline:
+                details.append(f"{label}/{name}: TIMEOUT({ut_timeout}s)")
+                all_violations.append(
+                    f"[{label}] {name}: TIMEOUT({ut_timeout}s) — the shard "
+                    f"did not finish, so its tests are unverified")
+                ts_print(f"[pre_ci] ut: [{label}/{name}] batch "
+                         f"TIMEOUT({ut_timeout}s)")
+            seen: set[str] = set()
+            run_blocking = 0
+            for line in clean.splitlines():
+                m = failed_re.search(line.strip())
+                if not m:
+                    continue
+                token = m.group(2)
+                if not _valid_failure_target(token, target_files):
+                    if token not in ignored_targets:
+                        ignored_targets.add(token)
+                        ts_print(
+                            f"[pre_ci] ut: [{label}] ignoring a "
+                            f"failure-shaped line that is not one of this "
+                            f"batch's targets: {token}")
+                    continue
+                if token in seen:
+                    continue
+                seen.add(token)
+                v = f"[{label}] {line.strip()}"
+                ex = _failure_excerpt(clean, line.strip())
+                if ex:
+                    v += "\n" + ex
+                if vllm_version and token in baseline:
+                    baseline_violations.append(v)
+                    continue
+                if not vllm_version:
+                    main_failed_nodes.append(token)
+                    if _node_matches_baseline(token, main_baseline):
                         baseline_violations.append(v)
                         continue
-                    if not vllm_version:
-                        main_failed_nodes.append(token)
-                        if _node_matches_baseline(token, main_baseline):
-                            baseline_violations.append(v)
-                            continue
-                    all_violations.append(v)
-                    run_blocking += 1
-                if rr.returncode != 0:
-                    if not seen:
-                        all_files_clean = False
-                        all_violations.append(
-                            f"[{label}] {name}: exit={rr.returncode} — "
-                            f"{_unparseable_evidence(clean)}")
-                    elif run_blocking:
-                        all_files_clean = False
-                    # else: every parsed failure baseline-matched (release
-                    # lane, pre-existing) — reported above, never blocks.
-                summary_m = re.search(
-                    r"((?:\d+ failed, )?\d+ passed[^\n]*)", clean)
-                summary = (summary_m.group(1) if summary_m
-                           else f"exit={rr.returncode}")
-                details.append(f"{label}/{name}: {summary}")
-                ts_print(f"[pre_ci] ut: [{label}/{name}] {summary}")
+                all_violations.append(v)
+                run_blocking += 1
+            if res["exit"] != 0 and not res["timed_out"]:
+                if not seen:
+                    all_files_clean = False
+                    all_violations.append(
+                        f"[{label}] {name}: exit={res['exit']} — "
+                        f"{_unparseable_evidence(clean)}")
+                elif run_blocking:
+                    all_files_clean = False
+                # else: every parsed failure baseline-matched (release
+                # lane, pre-existing) — reported above, never blocks.
+            summary_m = re.search(
+                r"((?:\d+ failed, )?\d+ passed[^\n]*)", clean)
+            summary = (summary_m.group(1) if summary_m
+                       else f"exit={res['exit']}")
+            lane_summaries.setdefault(label, []).append(summary)
+            details.append(f"{label}/{name}: {summary}")
+            ts_print(f"[pre_ci] ut: [{label}/{name}] {summary}")
+
+        with log_path.open("w", encoding="utf-8") as lf:
+            for res in results:
+                part = Path(res["part_path"])
+                try:
+                    text = part.read_text(encoding="utf-8",
+                                          errors="replace")
+                except OSError:
+                    text = ""
+                finally:
+                    part.unlink(missing_ok=True)
+                lf.write(text)
+                _consume(res, text)
+        agg_lines: list[str] = []
+        if shard_count > 1:
+            for label, _v, _ver in versions:
+                agg = _summarize_shards(lane_summaries.get(label, []))
+                if agg:
+                    agg_lines.append(f"{label}: {agg} across "
+                                     f"{shard_count} shards")
+                    details.append(f"{label}/total: {agg}")
+                    ts_print(f"[pre_ci] ut: [{label}] TOTAL across "
+                             f"{shard_count} shards: {agg}")
+        aggregate_note = ("; " + "; ".join(agg_lines)) if agg_lines else ""
 
         baseline_note = ""
         if baseline_violations:
@@ -1013,11 +1262,14 @@ def check_ut(repo: Path, vllm_path: str | Path | None = None,
         failed_nodes = sorted(set(main_failed_nodes))
         scope_note = (f"{len(pytest_targets)} re-run node/file target(s)"
                       if reduced else f"{len(cpu_files)} files")
+        batch_note = ("single-process batch" if shard_count == 1
+                      else f"{len(jobs)}-process batch, contiguous shards")
         if all_files_clean:
             ts_print(f"\n[pre_ci] ut: OK — {scope_note} clean")
             return {"violations": [],
                     "detail": f"UT clean ({scope_note}, "
-                              f"single-process batch)" + baseline_note,
+                              f"{batch_note})" + aggregate_note
+                    + baseline_note,
                     "log_path": str(log_path),
                     "venv_python": str(venv_python) if venv_dir else "",
                     "failed_nodes": failed_nodes,

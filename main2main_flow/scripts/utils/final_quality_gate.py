@@ -31,7 +31,9 @@ Usage:
 from __future__ import annotations
 
 import json
+import os
 import re
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from main2main_flow.scripts.utils.pre_ci_check import (
@@ -39,8 +41,10 @@ from main2main_flow.scripts.utils.pre_ci_check import (
     _check_format,
     _check_mypy,
     _check_ut,
+    _ensure_mypy_venv,
     _full_import_scan_enabled,
 )
+from main2main_flow.scripts.utils.ut_check import _triton_numpy_spec
 from main2main_flow.scripts.utils.utils import (
     PRE_CI_FORMAT_AUTOFIX_FILE,
     exclude_generated_artifacts,
@@ -63,6 +67,36 @@ _ALL_CHECKS = ("format", "mypy", "mypy-tests-imports", "vllm-imports", "ut")
 # the main lane opens the log with write_text).
 _UT_FULL_LOG = "ut_gate.log"
 _UT_REDUCED_LOG = "ut_gate_reduced.log"
+
+
+def _statics_parallel_enabled() -> bool:
+    """Whether the four read-only gate checks run concurrently.
+
+    Default ON (2026-12-11): format must finish first (its ``--fix`` hooks
+    edit the tree) but mypy, mypy-tests-imports, vllm-imports and UT only
+    read the tree and wait on subprocesses, so serializing them wasted the
+    mypy minutes in front of a ~28-minute UT batch.
+    ``MAIN2MAIN_GATE_PARALLEL_STATICS=0`` restores the serial order, which is
+    the switch to flip when a failure only reproduces with a busy box.
+    """
+    return os.environ.get(
+        "MAIN2MAIN_GATE_PARALLEL_STATICS", "1").lower() not in (
+            "0", "false", "no", "off")
+
+
+def _warm_mypy_venv(needed: bool) -> None:
+    """Create the shared lint venv once, before the threads race for it.
+
+    ``_ensure_mypy_venv`` is already thread-safe; warming it here just keeps
+    the (minutes-long) venv build off the concurrent path.  Any failure falls
+    through to the per-check path, which degrades to system mypy itself.
+    """
+    if not needed:
+        return
+    try:
+        _ensure_mypy_venv(_triton_numpy_spec(label="mypy"))
+    except Exception as exc:  # noqa: BLE001 — never fail the gate here
+        ts_print(f"[final_quality_gate] mypy venv pre-warm skipped: {exc}")
 
 
 def _not_run(name: str) -> dict:
@@ -215,57 +249,90 @@ def run_final_quality_gate(
     # post-hook tree, or the verdict belongs to a tree nobody shipped (see
     # the tree-durability incidents in AGENTS.md).
     fmt = _check_format(repo, artifact_dir=log_dir)
-    # fresh_cache: a certification round must not trust an incremental cache
-    # written by an earlier round whose mypy.ini edit was later discarded
-    # (PR 19089: a [mypy-vllm...glm5_next] ignore_missing_imports override
-    # from a dead branch whitewashed the next run's gate while CI, with a
-    # clean cache, failed on the same import).
-    if run_mypy:
-        mypy = _check_mypy(
+
+    # The other four checks only READ the tree and wait on subprocesses, so
+    # they run concurrently (same pattern as pre_ci_check's statics pool):
+    # the round's wall clock becomes max(mypy, ut) instead of the sum.  Both
+    # mypy calls use fresh_cache=True -> --no-incremental, so they share no
+    # cache directory; the ONLY shared state is the persistent lint venv,
+    # which _ensure_mypy_venv serializes behind its own lock (and which we
+    # pre-warm here so the two threads never race on creating it).
+    def _run_mypy() -> dict:
+        # fresh_cache: a certification round must not trust an incremental
+        # cache written by an earlier round whose mypy.ini edit was later
+        # discarded (PR 19089: a [mypy-vllm...glm5_next] ignore_missing_imports
+        # override from a dead branch whitewashed the next run's gate while
+        # CI, with a clean cache, failed on the same import).
+        if not run_mypy:
+            return _not_run("mypy")
+        return _check_mypy(
             repo, vllm_path,
             vllm_release_path if mypy_release else None,
             fresh_cache=fresh_mypy,
             python_versions=mypy_versions,
         )
-    else:
-        mypy = _not_run("mypy")
-    # CI's tools/mypy.sh checks the WHOLE tests/examples tree; pre_ci only
-    # checks vllm_ascend + *changed* test files, so an unchanged test that
-    # imports a module the target vllm deleted is invisible to every step
-    # (PR 19089: tests/ut/models/test_glm5_next_mtp.py still imported the
-    # GLM5-Next config that vllm#57387 moved into transformers, and CI's
-    # pre-commit rejected the PR).  One pass is enough: import resolution
-    # does not vary across 3.10/3.11/3.12 for these module-level imports.
-    if run_imports:
-        test_imports = _check_mypy(
+
+    def _run_test_imports() -> dict:
+        # CI's tools/mypy.sh checks the WHOLE tests/examples tree; pre_ci
+        # only checks vllm_ascend + *changed* test files, so an unchanged
+        # test that imports a module the target vllm deleted is invisible to
+        # every step (PR 19089: tests/ut/models/test_glm5_next_mtp.py still
+        # imported the GLM5-Next config that vllm#57387 moved into
+        # transformers, and CI's pre-commit rejected the PR).  One pass is
+        # enough: import resolution does not vary across 3.10/3.11/3.12 for
+        # these module-level imports.
+        if not run_imports:
+            return _not_run("mypy-tests-imports")
+        return _check_mypy(
             repo, vllm_path,
             fresh_cache=True,
             targets=("examples", "tests"),
             filter_sigs=_VLLM_MISSING_MODULE_SIGS,
             python_versions=("3.10",),
         )
+
+    def _run_imports_scan() -> dict:
+        # Whole-tree vllm import existence: always runs (file I/O only) — a
+        # reduced scope must not be able to skip the check that catches an
+        # upstream module deletion on an unchanged ascend file.
+        return _check_vllm_imports(repo, vllm_path, vllm_release_path)
+
+    def _run_ut() -> dict:
+        if run_ut:
+            return _check_ut(
+                repo, vllm_path,
+                vllm_release_path=vllm_release_path if ut_release else None,
+                release_tag=release_tag,
+                node_ids=ut_nodes,
+                log_path=log_dir / (
+                    _UT_REDUCED_LOG if ut_nodes else _UT_FULL_LOG),
+            )
+        if not ut_env_on:
+            ts_print("[final_quality_gate] UT gate DISABLED via "
+                     "MAIN2MAIN_UT_GATE=0 — skipping _check_ut")
+            return {"violations": [],
+                    "detail": "UT gate disabled (MAIN2MAIN_UT_GATE=0)",
+                    "skipped": True, "harness_error": False}
+        return _not_run("ut")
+
+    _jobs = (("mypy", _run_mypy),
+             ("mypy-tests-imports", _run_test_imports),
+             ("vllm-imports", _run_imports_scan),
+             ("ut", _run_ut))
+    _results: dict[str, dict] = {}
+    if _statics_parallel_enabled():
+        _warm_mypy_venv(run_mypy or run_imports)
+        with ThreadPoolExecutor(max_workers=len(_jobs)) as pool:
+            futures = [(name, pool.submit(fn)) for name, fn in _jobs]
+            for name, fut in futures:
+                _results[name] = fut.result()
     else:
-        test_imports = _not_run("mypy-tests-imports")
-    # Whole-tree vllm import existence: always runs (file I/O only) — a
-    # reduced scope must not be able to skip the check that catches an
-    # upstream module deletion on an unchanged ascend file.
-    imports_scan = _check_vllm_imports(repo, vllm_path, vllm_release_path)
-    if run_ut:
-        ut = _check_ut(
-            repo, vllm_path,
-            vllm_release_path=vllm_release_path if ut_release else None,
-            release_tag=release_tag,
-            node_ids=ut_nodes,
-            log_path=log_dir / (_UT_REDUCED_LOG if ut_nodes else _UT_FULL_LOG),
-        )
-    elif not ut_env_on:
-        ut = {"violations": [],
-              "detail": "UT gate disabled (MAIN2MAIN_UT_GATE=0)",
-              "skipped": True, "harness_error": False}
-        ts_print("[final_quality_gate] UT gate DISABLED via "
-                 "MAIN2MAIN_UT_GATE=0 — skipping _check_ut")
-    else:
-        ut = _not_run("ut")
+        for name, fn in _jobs:
+            _results[name] = fn()
+    mypy = _results["mypy"]
+    test_imports = _results["mypy-tests-imports"]
+    imports_scan = _results["vllm-imports"]
+    ut = _results["ut"]
 
     fmt_ok = len(fmt["violations"]) == 0 or fmt.get("skipped", False)
     mypy_ok = len(mypy["violations"]) == 0 or mypy.get("skipped", False)
