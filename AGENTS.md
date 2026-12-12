@@ -395,10 +395,16 @@ class outcome:
   delegated;
 - failure → `git rebase --abort`; `MAIN2MAIN_BASELINE_STRICT=1` (CI default)
   fails the run with the evidence path, `=0` resets to upstream and continues
-  in fresh mode (loud warning).  `baseline_ahead` (baseline pin newer than
-  main's), `main_ahead` (main's pin at or ahead of the baseline's) and
-  `fully_upstreamed` (every baseline commit dropped) also continue
-  fresh without being treated as errors.
+  in fresh mode (loud warning).  `main_ahead` (main's pin at or ahead of the
+  baseline's) and `fully_upstreamed` (every baseline commit dropped) also
+  continue fresh without being treated as errors.  The reverse — a baseline
+  pin NEWER than main's — is the **normal daily state** while the last
+  main2main PR is unmerged (run #342 / PR 25740: planned from the baseline's
+  `98477bfe`, not main's `9d86a6a3`): the baseline replays and keeps its pin.
+  The old `baseline_ahead`→fresh branch was removed — its ancestry test
+  queried the ascend repo for vLLM SHAs, so it never fired in CI, and had it
+  fired it would have fresh-reset on every pending-PR run (the run #323
+  shape, systematic).
 
 Evidence lives in `workspace/baseline_rebase/result.json` plus per-round
 patches/notes, and a "Baseline rebase" section is added to the PR body and

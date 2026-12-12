@@ -322,7 +322,7 @@ def test_baseline_behind_upstream_is_fully_upstreamed(tmp_path):
     assert _git(repo, "rev-parse", "HEAD") == main_sha
 
 
-def test_baseline_newer_than_main_uses_fresh_mode(tmp_path):
+def test_baseline_newer_than_main_replays_and_keeps_the_pin(tmp_path):
     repo = tmp_path / "ascend"
     repo.mkdir()
     _git(repo, "init", "-b", "main")
@@ -336,15 +336,22 @@ def test_baseline_newer_than_main_uses_fresh_mode(tmp_path):
     _git(repo, "branch", "main-snapshot")
     _git(repo, "checkout", "-b", "baseline", c1)
     _write(repo, PIN, c2 + "\n")
+    _write(repo, "x.py", "VALUE = 2\n")
     _commit(repo, "c3")
     _git(repo, "branch", "-f", "main", "main-snapshot")
 
     result = _run(repo, c2, tmp_path)
 
+    # A baseline pin newer than main's is the pending-PR norm (run #342 /
+    # PR 25740): replay the baseline, keep the newer pin, never reset onto
+    # main.  The deleted baseline_ahead branch fresh-reset here.
     assert result.ok
-    assert result.mode == "baseline_ahead"
-    assert result.use_fresh
-    assert _git(repo, "rev-parse", "HEAD") == c2
+    assert result.mode == "clean"
+    assert not result.use_fresh
+    assert result.resolved_pin == c2
+    assert _git(repo, "rev-parse", "HEAD") != c2
+    assert (repo / PIN).read_text(encoding="utf-8").strip() == c2
+    assert _git(repo, "show", "HEAD:x.py").strip() == "VALUE = 2"
 
 
 def _vllm_history(tmp_path: Path) -> tuple[Path, str, str, str]:
@@ -416,7 +423,7 @@ def test_upstream_pin_behind_keeps_the_baseline_pin(tmp_path):
     assert result.mode == "clean"
     assert not result.use_fresh
     assert result.resolved_pin == pin_c
-    assert "inconclusive" in result.detail
+    assert "behind the baseline pin" in result.detail
 
 
 def test_pins_unknown_to_vllm_checkout_fall_back_to_replay(tmp_path):

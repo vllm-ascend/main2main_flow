@@ -74,18 +74,24 @@ class RebaseResult:
 
     ``ok`` means the run may continue.  ``use_fresh`` means it continues in
     fresh mode (the branch was moved to upstream main): the baseline was
-    ahead of main, fully upstreamed, or could not be resolved and strict mode
-    is off.  ``ok=False`` is an environment/guard failure the caller must
-    surface loudly.
+    fully upstreamed, main's pin was at or ahead of the baseline's, or the
+    baseline could not be resolved and strict mode is off.  ``ok=False`` is
+    an environment/guard failure the caller must surface loudly.
 
     ``mode`` is one of: ``skipped`` (no SHA handed over), ``noop`` (baseline
     already based on upstream), ``clean`` (replayed without conflicts),
-    ``adapter`` (conflicts resolved by the adapter), ``fully_upstreamed`` /
-    ``baseline_ahead`` / ``main_ahead`` (fresh mode, not an error),
-    ``exhausted`` /
+    ``adapter`` (conflicts resolved by the adapter), ``main_ahead`` /
+    ``fully_upstreamed`` (fresh mode, not an error), ``exhausted`` /
     ``guard_failed`` / ``adapter_unavailable`` / ``timeout`` (resolution
     failed; ``ok=True`` only when strict is off and the branch was reset to
     upstream), and ``error`` (the rebase never started).
+
+    A baseline pin NEWER than main's is NOT a fresh outcome: while the last
+    main2main PR is unmerged the baseline always leads main, so the baseline
+    replays and keeps its pin (run #342 / PR 25740).  The former
+    ``baseline_ahead`` mode was removed — its ancestry test queried the
+    ascend repo for vLLM SHAs, so it never fired in CI, and had it fired it
+    would have fresh-reset on every pending-PR run (the run #323 shape).
     """
 
     mode: str = "skipped"
@@ -161,28 +167,34 @@ def _commit_present(repo: Path, rev: str) -> bool:
 
 
 def _pins_at_or_ahead(vllm_repo: Path, baseline_pin: str,
-                      main_pin: str) -> tuple[bool, str]:
-    """Whether the upstream pin is at or ahead of the baseline pin on vLLM main.
+                      main_pin: str) -> tuple[str, str]:
+    """Classify the two vLLM pins: ``ahead``, ``behind`` or ``inconclusive``.
 
     The comparison must run in the vLLM checkout: both values are vLLM commit
     SHAs, which are not objects of the vllm-ascend repository (a
     ``merge-base --is-ancestor`` on the ascend repo can never resolve them).
-    An inconclusive comparison returns ``False`` plus the reason, so the
-    caller falls back to replaying the baseline.
+    An inconclusive comparison (pin commit missing from the vLLM checkout,
+    empty pin, incomparable pins) returns ``inconclusive`` plus the reason,
+    so the caller falls back to replaying the baseline.  ``behind`` — the
+    baseline pins a NEWER vLLM commit than main — is the normal daily state
+    while the last main2main PR is unmerged: the caller replays and keeps
+    the baseline's pin (run #342 / PR 25740).
     """
     if not baseline_pin or not main_pin:
-        return False, "pin file missing on one side"
+        return "inconclusive", "pin file missing on one side"
     if baseline_pin == main_pin:
-        return True, "identical pins"
+        return "ahead", "identical pins"
     if not (vllm_repo / ".git").exists():
-        return False, f"vLLM checkout {vllm_repo} is not a git repository"
+        return "inconclusive", f"vLLM checkout {vllm_repo} is not a git repository"
     if not _commit_present(vllm_repo, baseline_pin):
-        return False, f"baseline pin {baseline_pin[:12]} is not in the vLLM checkout"
+        return "inconclusive", f"baseline pin {baseline_pin[:12]} is not in the vLLM checkout"
     if not _commit_present(vllm_repo, main_pin):
-        return False, f"upstream pin {main_pin[:12]} is not in the vLLM checkout"
+        return "inconclusive", f"upstream pin {main_pin[:12]} is not in the vLLM checkout"
     if _is_ancestor(vllm_repo, baseline_pin, main_pin):
-        return True, "the baseline pin is an ancestor of the upstream pin"
-    return False, "the upstream pin is not ahead of the baseline pin"
+        return "ahead", "the baseline pin is an ancestor of the upstream pin"
+    if _is_ancestor(vllm_repo, main_pin, baseline_pin):
+        return "behind", "the upstream pin is an ancestor of the baseline pin"
+    return "inconclusive", "the pins are not comparable on vLLM main"
 
 
 def _rebase_in_progress(repo: Path) -> bool:
@@ -390,9 +402,12 @@ def rebase_baseline(
     When *vllm_path* is given (the daily flow), the two vLLM pins are compared
     first: an upstream pin at or ahead of the baseline's makes the incremental
     state unusable (nothing left to replay), so the branch is reset to
-    ``upstream_sha`` and ``mode=main_ahead`` marks the fresh outcome.  An
-    inconclusive comparison (pin commit missing from the vLLM checkout, empty
-    pin) keeps the replay and records why.  Callers that must never be reset
+    ``upstream_sha`` and ``mode=main_ahead`` marks the fresh outcome.  A
+    baseline pin NEWER than upstream main's (a main2main PR still unmerged —
+    the normal daily state) or an inconclusive comparison (pin commit missing
+    from the vLLM checkout, empty pin) keeps the replay and records why; the
+    replay's guards force both pin files to the baseline's values, so the
+    newer pin survives.  Callers that must never be reset
     (``pr_maintenance``) simply omit *vllm_path*.
     """
     repo = Path(ascend_path)
@@ -463,9 +478,9 @@ def rebase_baseline(
     # the incremental state adds nothing and replaying it re-opens a range main
     # already covers.  Start from main instead (user decision 2026-12-11).
     if vllm_path and _env_flag("MAIN2MAIN_BASELINE_MAIN_AHEAD", "1"):
-        ahead, why = _pins_at_or_ahead(
+        status, why = _pins_at_or_ahead(
             Path(vllm_path), result.baseline_pin, main_pin)
-        if ahead:
+        if status == "ahead":
             result.mode, result.use_fresh = "main_ahead", True
             result.detail = (
                 f"upstream pin {main_pin[:12]} is at or ahead of the baseline "
@@ -474,22 +489,28 @@ def rebase_baseline(
             ts_print("[baseline-rebase] " + result.detail
                      + " — continuing in fresh mode")
             return abort(fresh=True)
-        result.detail = ("main/baseline pin comparison inconclusive "
-                         f"({why}) — replaying the baseline")
+        if status == "behind":
+            # A main2main PR is still unmerged: the baseline pin leads
+            # main's by design.  Replay and keep the pin — a fresh reset
+            # here would re-open the range the pending PR already covers
+            # (run #342 / PR 25740 is the healthy shape, run #323 the
+            # reset's).
+            result.detail = (
+                f"upstream pin {main_pin[:12]} is behind the baseline pin "
+                f"{result.baseline_pin[:12]} (a main2main PR is still "
+                f"unmerged) — replaying the baseline to keep the newer pin")
+        else:
+            result.detail = ("main/baseline pin comparison inconclusive "
+                             f"({why}) — replaying the baseline")
         ts_print("[baseline-rebase] " + result.detail)
 
-    # Baseline built on a NEWER vLLM pin than main's: rebasing would downgrade
-    # the pin, so the incremental state is not usable.  Fresh mode is correct.
-    if (result.baseline_pin and main_pin
-            and result.baseline_pin != main_pin
-            and _is_ancestor(repo, main_pin, result.baseline_pin)):
-        result.mode, result.use_fresh = "baseline_ahead", True
-        result.detail = (f"baseline pin {result.baseline_pin[:12]} is newer "
-                         f"than upstream pin {main_pin[:12]}")
-        ts_print("[baseline-rebase] " + result.detail
-                 + " — continuing in fresh mode")
-        return abort(fresh=True)
-
+    # NOTE: there is deliberately no ``baseline_ahead`` branch here.  A
+    # baseline pin NEWER than upstream main's is the normal daily state
+    # while the last main2main PR is unmerged, so the baseline replays and
+    # keeps its pin.  The former branch (2026-12) was removed: it queried
+    # the ASCEND repo for two vLLM SHAs (never resolvable objects there),
+    # so it could not fire in CI, and had it fired it would have fresh-reset
+    # on every pending-PR run — the run #323 shape, systematic.
     merge_base = _out(repo, "merge-base", head, upstream)
     ts_print(f"[baseline-rebase] replaying baseline {head[:12]} onto "
              f"upstream {upstream[:12]}")

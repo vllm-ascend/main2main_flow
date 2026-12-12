@@ -99,7 +99,7 @@ def test_rebase_pr_branch_refuses_to_replace_the_branch(monkeypatch, repo):
     before = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
     monkeypatch.setattr(
         "main2main_flow.scripts.utils.baseline_rebase.rebase_baseline",
-        lambda *args, **kwargs: RebaseResult(mode="baseline_ahead", ok=True, use_fresh=True),
+        lambda *args, **kwargs: RebaseResult(mode="exhausted", ok=True, use_fresh=True),
     )
 
     outcome = rb.rebase_pr_branch(repo, "deadbeef")
