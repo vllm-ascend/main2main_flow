@@ -42,7 +42,11 @@ import re
 import shutil
 import subprocess
 import sys
+import tarfile
+import tempfile
 import time
+import tokenize
+import urllib.request
 import zipfile
 from pathlib import Path
 
@@ -1297,6 +1301,278 @@ def verify_precommit(workspace: Path) -> tuple[bool, str]:
     return ok, output
 
 
+# --- Local mypy gate (PR 25740) ---
+#
+# The repo's pre-commit hooks never run mypy: it is a separate step of the CI
+# pre-commit job, which checks the vllm tree out at the verified main commit
+# onto PYTHONPATH and runs `tools/mypy.sh` (``mypy --follow-imports skip
+# --check-untyped-defs``) over ``vllm_ascend``, ``examples`` and ``tests``.
+# The fix chain's local gates were therefore structurally blind to it: PR
+# 25740's agent restored a compat shim byte-identically, shipped green ruff +
+# green targeted UT, and the CI mypy step rejected the head with the same
+# three ``[attr-defined]`` errors — twice (the round before, the agent had
+# deleted the same shim to silence mypy, which broke cpu-ut).  This gate
+# mirrors the CI invocation over the fix's own changed files so the
+# monkey-patch class is caught before the push.
+
+MYPY_GATE_ENV = "MAIN2MAIN_FIX_MYPY_GATE"
+MYPY_TIMEOUT = 600
+VLLM_SOURCE_TIMEOUT = 600
+# CI's pre-commit job validates the pin the same way before checking it out;
+# `_read_pin` falls back to "main", which must never be silently type-checked.
+_PIN_SHA_RE = re.compile(r"^[0-9a-f]{7,40}$")
+_VLLM_SOURCE_ROOT = Path(tempfile.gettempdir()) / "main2main-mypy-vllm"
+
+
+def _mypy_targets(workspace: Path) -> list[str]:
+    """Changed python files the CI mypy step would type-check.
+
+    CI runs mypy over ``vllm_ascend``, ``examples`` and ``tests``; the local
+    gate checks the fix's footprint inside those roots only — the rest of the
+    tree stays CI's job.
+    """
+    targets = []
+    for path in changed_paths(workspace):
+        norm = path.replace("\\", "/")
+        if norm.endswith(".py") and norm.split("/", 1)[0] in ("vllm_ascend", "examples", "tests"):
+            targets.append(norm)
+    return targets
+
+
+def _download_vllm_source(pin: str) -> Path | None:
+    """Fetch (and memoise) the vllm source tree at *pin*; return its dir.
+
+    The returned directory holds the ``vllm`` package, ready for PYTHONPATH.
+    git goes first (the self-hosted runners reach github.com through their
+    mirror rewrite, which only git sees); the codeload tarball is the
+    fallback.  Any failure returns None — the caller fails open and CI mypy
+    stays the gate.
+    """
+    cached = _VLLM_SOURCE_ROOT / pin
+    if (cached / "vllm").is_dir():
+        return cached
+    try:
+        _VLLM_SOURCE_ROOT.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return None
+    work = _VLLM_SOURCE_ROOT / f".tmp-{pin}-{os.getpid()}"
+    shutil.rmtree(work, ignore_errors=True)
+    try:
+        work.mkdir(parents=True, exist_ok=True)
+        # Route 1: plain git fetch — benefits from the runner's insteadOf
+        # mirror, the one route to github.com the runners are proven to have.
+        subprocess.run(
+            ["git", "init", "-q", str(work)],
+            capture_output=True,
+            timeout=120,
+            check=True,
+        )
+        subprocess.run(
+            [
+                "git",
+                "-C",
+                str(work),
+                "fetch",
+                "--depth",
+                "1",
+                "--quiet",
+                "https://github.com/vllm-project/vllm.git",
+                pin,
+            ],
+            capture_output=True,
+            timeout=VLLM_SOURCE_TIMEOUT,
+            check=True,
+        )
+        subprocess.run(
+            ["git", "-C", str(work), "checkout", "--quiet", "FETCH_HEAD", "--", "vllm"],
+            capture_output=True,
+            timeout=120,
+            check=True,
+        )
+        if (work / "vllm").is_dir():
+            shutil.rmtree(work / ".git", ignore_errors=True)
+            work.rename(cached)
+            return cached
+        raise RuntimeError("git checkout produced no vllm/ directory")
+    except Exception as exc:  # noqa: BLE001 - fall through to the tarball route
+        print(f"[main2main-pr] mypy gate: git fetch of vllm@{pin} failed: {exc}", file=sys.stderr)
+    shutil.rmtree(work, ignore_errors=True)
+    try:
+        work.mkdir(parents=True, exist_ok=True)
+        tarball = work / "vllm.tar.gz"
+        with (
+            urllib.request.urlopen(
+                f"https://codeload.github.com/vllm-project/vllm/tar.gz/{pin}",
+                timeout=VLLM_SOURCE_TIMEOUT,
+            ) as response,
+            open(tarball, "wb") as out,
+        ):
+            shutil.copyfileobj(response, out)
+        with tarfile.open(tarball) as tar:
+            members = tar.getmembers()
+            root = members[0].name.split("/", 1)[0]
+            for member in members:
+                if member.name != f"{root}/vllm" and not member.name.startswith(f"{root}/vllm/"):
+                    continue
+                if not member.isfile():
+                    continue
+                dest = work / member.name[len(root) + 1 :]
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                with tar.extractfile(member) as src, open(dest, "wb") as out:
+                    shutil.copyfileobj(src, out)
+        if (work / "vllm").is_dir():
+            tarball.unlink(missing_ok=True)
+            work.rename(cached)
+            return cached
+        return None
+    except Exception as exc:  # noqa: BLE001 - fail open; CI mypy stays the gate
+        print(f"[main2main-pr] mypy gate: vllm@{pin} source unavailable: {exc}", file=sys.stderr)
+        shutil.rmtree(work, ignore_errors=True)
+        return None
+
+
+def verify_mypy(workspace: Path) -> tuple[bool, str]:
+    """Mirror the CI pre-commit job's mypy step over the fix's changed files.
+
+    Fail-open on tooling and environment errors (mypy uninstallable, vllm
+    source unfetchable, mypy crash) — the CI mypy step stays the gate.
+    Fail-closed on real findings: the caller hands the output to one bounded
+    agent retry and blocks the push when it survives.
+    """
+    if os.getenv(MYPY_GATE_ENV, "1").lower() in ("0", "false", "no", "off"):
+        return True, "skipped (mypy gate disabled)"
+    targets = _mypy_targets(workspace)
+    if not targets:
+        return True, "mypy skipped (no changed python files under the CI mypy roots)"
+    pin = _read_pin(workspace)
+    if not _PIN_SHA_RE.match(pin):
+        return True, f"mypy skipped (no pinned vllm commit: {pin!r}; CI mypy stays the gate)"
+    try:
+        import mypy  # noqa: F401
+    except ImportError:
+        if not pip_install("mypy"):
+            return True, "skipped (mypy not installable; CI mypy stays the gate)"
+    source = _download_vllm_source(pin)
+    if source is None:
+        return True, "skipped (vllm source unavailable; CI mypy stays the gate)"
+    env = dict(os.environ)
+    env["PYTHONPATH"] = os.pathsep.join(part for part in (str(source), env.get("PYTHONPATH", "")) if part)
+    try:
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "mypy",
+                "--follow-imports",
+                "skip",
+                "--check-untyped-defs",
+                # The fix job's env lacks the vllm/torch runtime deps; only the
+                # missing-import noise needs suppressing, not the findings.
+                "--ignore-missing-imports",
+                "--python-version",
+                "3.10",
+                *targets,
+            ],
+            cwd=str(workspace),
+            capture_output=True,
+            text=True,
+            timeout=MYPY_TIMEOUT,
+            env=env,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return True, f"skipped (mypy could not run: {exc})"
+    output = f"{result.stdout}\n{result.stderr}".strip()
+    if result.returncode == 1:
+        return False, output[-4000:]
+    if result.returncode != 0:
+        return True, f"skipped (mypy exited {result.returncode}): {output[-500:]}"
+    return True, f"mypy clean over {len(targets)} changed file(s)"
+
+
+# --- Runtime guard for target-less rounds (PR 25740) ---
+#
+# A round whose scan carries no test targets (a pre-commit-only failure)
+# routes no verification, and the write-back rule "skipped verification
+# counts as green" then ships the fix unverified.  PR 25740's round 2 used
+# exactly that hole: the agent deleted a runtime compat shim to silence
+# mypy, the push went through without a single test, and cpu-ut went from
+# green to 67 failed + 23 collection errors.  Such a round may now only
+# push comment-level edits on runtime paths.
+
+RUNTIME_GUARD_ENV = "MAIN2MAIN_FIX_RUNTIME_GUARD"
+# Mirrors the flow's `_E2E_RUNTIME_EXCLUDES` (scripts flow.py): tests/ut,
+# docs, .github and markdown cannot change engine behaviour; everything else
+# (vllm_ascend, tests/e2e, examples, root conftests) can.
+_NON_RUNTIME_PREFIXES = ("tests/ut/", "docs/", ".github/")
+_NON_RUNTIME_SUFFIXES = (".md",)
+
+
+def _is_runtime_path(path: str) -> bool:
+    norm = path.replace("\\", "/")
+    if norm.startswith(_NON_RUNTIME_PREFIXES):
+        return False
+    return not norm.endswith(_NON_RUNTIME_SUFFIXES)
+
+
+def _code_tokens(source: str) -> list[str] | None:
+    """Comment-insensitive token signature of python source.
+
+    Two sources whose signatures are equal can only differ in comments,
+    blank lines or line folding — none of which can change runtime
+    behaviour.  ``None`` when the source does not tokenize; the caller
+    treats that as a semantic change (conservative).
+    """
+    try:
+        return [
+            f"{token.type}:{token.string}"
+            for token in tokenize.generate_tokens(io.StringIO(source).readline)
+            if token.type not in (tokenize.COMMENT, tokenize.NL, tokenize.NEWLINE)
+        ]
+    except (tokenize.TokenError, SyntaxError, IndentationError, ValueError):
+        return None
+
+
+def _runtime_semantic_changes(workspace: Path) -> list[str]:
+    """Runtime files whose code the fix actually changed.
+
+    Modified python files are compared token-wise against HEAD, so a
+    comment-only edit (the sanctioned shape for a target-less round, e.g.
+    adding ``# type: ignore[attr-defined]``) does not count; docstring edits
+    do count (a STRING token), which is deliberately conservative.  New,
+    deleted, renamed and non-python runtime files always count.
+    """
+    semantic: list[str] = []
+    try:
+        status = git(workspace, "status", "--porcelain", "-uall")
+    except Exception:  # noqa: BLE001 - an unreadable status fails closed
+        return ["<git status unreadable>"]
+    for entry in status.splitlines():
+        if len(entry) < 4:
+            continue
+        code, path = entry[:2], entry[3:].strip().strip('"')
+        if " -> " in path:
+            path = path.split(" -> ", 1)[1]
+        if not path or not _is_runtime_path(path):
+            continue
+        if not path.endswith(".py") or code.strip() != "M":
+            semantic.append(path)
+            continue
+        try:
+            new_source = (workspace / path).read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            semantic.append(path)
+            continue
+        old_source = ""
+        try:
+            old_source = git(workspace, "show", f"HEAD:{path}")
+        except Exception:  # noqa: BLE001 - no HEAD blob means new content
+            semantic.append(path)
+            continue
+        if _code_tokens(new_source) != _code_tokens(old_source):
+            semantic.append(path)
+    return semantic
+
+
 def _fail(pr: int, body: str, reason: str) -> int:
     """Comment the stage failure, echo it to the job log, and exit non-zero.
 
@@ -1557,11 +1833,18 @@ def apply_stage(pr: int, round_no: int, workspace: Path, evidence_root: Path | N
         )
 
     ok, gate_output = verify_precommit(workspace)
+    gate_kind = "pre-commit"
+    if ok:
+        # The pre-commit hooks never run mypy (it is a separate CI job step),
+        # so a shim that satisfies ruff can still be CI-red (PR 25740).
+        ok, mypy_output = verify_mypy(workspace)
+        if not ok:
+            gate_kind, gate_output = "mypy", mypy_output
     if not ok:
         # One bounded in-job retry: hand the gate output back to the agent.
         try:
             retry = run_agent(
-                build_fix_prompt(scan, round_no, gate_retry=gate_output, workspace=workspace),
+                build_fix_prompt(scan, round_no, gate_retry=gate_output, gate_kind=gate_kind, workspace=workspace),
                 workspace,
                 model,
             )
@@ -1574,12 +1857,17 @@ def apply_stage(pr: int, round_no: int, workspace: Path, evidence_root: Path | N
             print(f"[main2main-pr] fix retry agent launch failed: {exc}", file=sys.stderr)
         drop_ci_changes(workspace, ci_snapshot)
         ok, gate_output = verify_precommit(workspace)
+        gate_kind = "pre-commit"
+        if ok:
+            ok, mypy_output = verify_mypy(workspace)
+            if not ok:
+                gate_kind, gate_output = "mypy", mypy_output
         if not ok:
             return _fail(
                 pr,
-                "[Bot]: main2main fix: the pre-commit gates still fail after the auto-fix and "
-                "one agent retry; nothing was pushed.\n\n```\n" + gate_output.strip()[-2000:] + "\n```",
-                f"pre-commit gates still fail: {gate_output.strip()[-500:]}",
+                "[Bot]: main2main fix: the local gates still fail after the auto-fix and "
+                f"one agent retry ({gate_kind}); nothing was pushed.\n\n```\n" + gate_output.strip()[-2000:] + "\n```",
+                f"{gate_kind} gate still fails: {gate_output.strip()[-500:]}",
             )
 
     shutil.rmtree(evidence_in_tree, ignore_errors=True)
@@ -1591,6 +1879,43 @@ def apply_stage(pr: int, round_no: int, workspace: Path, evidence_root: Path | N
             body += f"\n\n{summary}"
         body += "\n\n" + no_changes_report(workspace, entry, result, evidence_root)
         return _fail(pr, body, "the agent left no tree change; see no-changes.md")
+
+    if os.getenv(RUNTIME_GUARD_ENV, "1").lower() not in ("0", "false", "no", "off") and not scan.get("targets"):
+        # PR 25740: a target-less (pre-commit-only) round routes no
+        # verification, and "skipped counts as green" then ships runtime
+        # edits untested — its round 2 deleted a compat shim this way.
+        runtime = _runtime_semantic_changes(workspace)
+        if runtime:
+            detail = "\n".join(
+                [
+                    "# Runtime guard (target-less round)",
+                    "",
+                    "The fix modified runtime code while this round's scan carries",
+                    "no test targets to verify against. Nothing was pushed.",
+                    "",
+                    "Semantic runtime files:",
+                    *[f"- {path}" for path in runtime],
+                    "",
+                    "## git status --porcelain -uall",
+                    "",
+                    "```\n" + git(workspace, "status", "--porcelain", "-uall") + "\n```",
+                ]
+            )
+            (evidence_root / "runtime-guard.md").write_text(detail, encoding="utf-8")
+            return _fail(
+                pr,
+                "[Bot]: main2main fix refused to push: this round had no test targets "
+                "to verify against, but the fix modified runtime code "
+                f"({', '.join(runtime)}).\n\n"
+                "A pre-commit-only repair must stay behaviour-preserving (comments, "
+                "`# type: ignore[...]`, docs) — the preferred shape for a mypy finding "
+                "on a compat shim is a `# type: ignore[attr-defined]` comment, never "
+                "deleting the shim. A runtime-semantic change would be pushed "
+                "unverified (PR 25740's round 2 broke cpu-ut this way), so nothing "
+                "was pushed. Re-run `/main2main --fix` for another behaviour-preserving "
+                "attempt, or review and push the change manually.",
+                f"refused: runtime changes without test targets: {', '.join(runtime)}",
+            )
 
     new_sha = commit_changes(workspace, f"fix: repair main2main CI failures (round {round_no})")
     verify_branch = VERIFY_BRANCH_TEMPLATE.format(pr=pr, round=round_no)

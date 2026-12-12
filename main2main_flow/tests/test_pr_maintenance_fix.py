@@ -1629,3 +1629,335 @@ def test_writeback_reports_a_rejected_lease(monkeypatch):
 
     assert fix.writeback_stage(7, 1, "success", "abc", "main2main/fix/7/r1", "def", "42") == 1
     assert comments and "could not write the verified branch back" in comments[0]
+
+
+# --- Local mypy gate + runtime guard (PR 25740) ---
+#
+# PR 25740 ping-ponged because the two verification axes were each only
+# visible in CI: the agent deleted a runtime compat shim to silence mypy
+# (pre-commit-only round, verification skipped, cpu-ut broke), then restored
+# it byte-identically (cpu-ut round, mypy invisible locally, CI red again).
+# The local mypy gate makes the type axis visible before the push; the
+# runtime guard refuses semantic runtime edits in target-less rounds.
+
+
+def test_build_fix_prompt_carries_the_mypy_durable_shapes():
+    prompt = agent.build_fix_prompt({"digest": "d"}, 1)
+    assert "mypy runs in CI" in prompt
+    assert "load-bearing" in prompt
+    assert "NEVER" in prompt
+    assert "type: ignore[attr-defined]" in prompt
+    assert '__dict__["X"] = module.Y' in prompt
+
+
+def test_build_fix_prompt_warns_a_target_less_round_to_stay_comment_only():
+    prompt = agent.build_fix_prompt({"digest": "d", "targets": []}, 1)
+    assert "NO test targets" in prompt
+    assert "refused" in prompt
+    assert "behaviour-preserving" in prompt
+
+    targeted = agent.build_fix_prompt({"digest": "d", "targets": ["tests/e2e/a.py"]}, 1)
+    assert "NO test targets" not in targeted
+
+
+def test_build_fix_prompt_names_the_gate_that_rejected_the_tree():
+    prompt = agent.build_fix_prompt({"digest": "d"}, 1, gate_retry="attr-defined", gate_kind="mypy")
+    assert "mypy gate rejected" in prompt
+
+    default = agent.build_fix_prompt({"digest": "d"}, 1, gate_retry="F401 unused import")
+    assert "ruff/pre-commit gate rejected" in default
+
+
+def test_is_runtime_path_mirrors_the_e2e_runtime_slice():
+    assert fix._is_runtime_path("vllm_ascend/hisparse/__init__.py")
+    assert fix._is_runtime_path("tests/e2e/foo.py")
+    assert fix._is_runtime_path("examples/run.py")
+    assert fix._is_runtime_path("conftest.py")
+    assert not fix._is_runtime_path("tests/ut/core/test_a.py")
+    assert not fix._is_runtime_path("docs/a.md")
+    assert not fix._is_runtime_path(".github/workflows/pr_test.yaml")
+    assert not fix._is_runtime_path("README.md")
+
+
+def test_code_tokens_ignores_comments_and_blank_lines_only():
+    before = "x = 1\ny = 2\n"
+    comment_only = "x = 1  # main2main: keep\ny = 2\n\n# new note\n"
+    assert fix._code_tokens(before) == fix._code_tokens(comment_only)
+
+    # The sanctioned shape for a target-less mypy round: the ignore comment
+    # cannot change runtime behaviour, so the token signature is unchanged.
+    bare = "m.attr = m.other\n"
+    ignored = "m.attr = m.other  # type: ignore[attr-defined]\n"
+    assert fix._code_tokens(bare) == fix._code_tokens(ignored)
+
+    assert fix._code_tokens(before) != fix._code_tokens("x = 1\ny = 3\n")
+    assert fix._code_tokens("def broken(:\n") is None
+
+
+def _runtime_repo(tmp_path):
+    """A real git repo with one runtime and one tests/ut file committed."""
+    repo = tmp_path / "repo"
+    (repo / "vllm_ascend").mkdir(parents=True)
+    (repo / "tests" / "ut").mkdir(parents=True)
+    (repo / "vllm_ascend" / "shim.py").write_text("a = 1\n", encoding="utf-8")
+    (repo / "tests" / "ut" / "t.py").write_text("b = 2\n", encoding="utf-8")
+    author = ("-c", "user.name=test", "-c", "user.email=test@example.com")
+    fix.git(repo, "init", "-q")
+    fix.git(repo, *author, "add", "-A")
+    fix.git(repo, *author, "commit", "-q", "-m", "init")
+    return repo
+
+
+def test_runtime_semantic_changes_skips_comment_only_edits(tmp_path):
+    repo = _runtime_repo(tmp_path)
+    (repo / "vllm_ascend" / "shim.py").write_text("a = 1  # type: ignore[attr-defined]\n", encoding="utf-8")
+    (repo / "tests" / "ut" / "t.py").write_text("b = 3\n", encoding="utf-8")
+
+    # The tests/ut edit is outside the runtime slice; the comment-only
+    # runtime edit is behaviour-preserving.
+    assert fix._runtime_semantic_changes(repo) == []
+
+
+def test_runtime_semantic_changes_flags_code_new_and_deleted_files(tmp_path):
+    repo = _runtime_repo(tmp_path)
+    (repo / "vllm_ascend" / "shim.py").write_text("a = 2\n", encoding="utf-8")
+    (repo / "vllm_ascend" / "new.py").write_text("c = 3\n", encoding="utf-8")
+    (repo / "tests" / "ut" / "t.py").unlink()
+    assert "tests/ut/t.py" not in fix._runtime_semantic_changes(repo)
+
+    findings = fix._runtime_semantic_changes(repo)
+    assert "vllm_ascend/shim.py" in findings
+    assert "vllm_ascend/new.py" in findings
+
+
+def test_runtime_semantic_changes_counts_docstring_edits(tmp_path):
+    # A STRING token is not a comment: docstring edits stay semantic on
+    # purpose (conservative; the refusal comment names the file anyway).
+    repo = _runtime_repo(tmp_path)
+    (repo / "vllm_ascend" / "shim.py").write_text('"""doc"""\na = 1\n', encoding="utf-8")
+    assert fix._runtime_semantic_changes(repo) == ["vllm_ascend/shim.py"]
+
+
+def test_mypy_targets_filters_to_the_ci_mypy_roots(monkeypatch, tmp_path):
+    monkeypatch.setattr(
+        fix,
+        "changed_paths",
+        lambda ws: [
+            "vllm_ascend/hisparse/__init__.py",
+            "tests/ut/models/test_a.py",
+            "examples/run.py",
+            "docs/gone.md",
+            "tools/format.sh",
+            ".github/workflows/x.yaml",
+        ],
+    )
+    # CI's tools/mypy.sh type-checks vllm_ascend, examples AND the whole
+    # tests tree — tests/ut included.
+    assert fix._mypy_targets(tmp_path) == [
+        "vllm_ascend/hisparse/__init__.py",
+        "tests/ut/models/test_a.py",
+        "examples/run.py",
+    ]
+
+
+def _mypy_harness(monkeypatch, tmp_path, returncode, stdout=""):
+    """A workspace with a pinned vllm commit and a fake mypy run."""
+    workspace = tmp_path / "ws"
+    (workspace / ".github").mkdir(parents=True)
+    (workspace / ".github" / "vllm-main-verified.commit").write_text(
+        "1bafc737293f1bc52ae1240cf8eb6cc93c986138", encoding="utf-8"
+    )
+    monkeypatch.setattr(fix, "changed_paths", lambda ws: ["vllm_ascend/hisparse/__init__.py"])
+    monkeypatch.setattr(fix, "_download_vllm_source", lambda pin: tmp_path / "vllm-src")
+    # mypy may not be importable in the test env; the fake run below is the
+    # thing under test, so an "install" must never reach the network.
+    monkeypatch.setattr(fix, "pip_install", lambda *pkgs: True)
+
+    class _Result:
+        pass
+
+    result = _Result()
+    result.returncode = returncode
+    result.stdout = stdout
+    result.stderr = ""
+    monkeypatch.setattr(
+        fix.subprocess,
+        "run",
+        lambda *args, **kwargs: result,
+    )
+    return workspace
+
+
+def test_verify_mypy_blocks_on_real_findings(monkeypatch, tmp_path):
+    workspace = _mypy_harness(
+        monkeypatch,
+        tmp_path,
+        1,
+        "vllm_ascend/hisparse/__init__.py:20: error: Module has no attribute "
+        '"HISPARSE_RESIDENT_SUFFIX"  [attr-defined]',
+    )
+    ok, note = fix.verify_mypy(workspace)
+    assert not ok
+    assert "attr-defined" in note
+
+
+def test_verify_mypy_passes_a_clean_tree(monkeypatch, tmp_path):
+    workspace = _mypy_harness(monkeypatch, tmp_path, 0, "Success: no issues found")
+    ok, note = fix.verify_mypy(workspace)
+    assert ok
+    assert "mypy clean" in note
+
+
+def test_verify_mypy_fails_open_on_tooling_errors(monkeypatch, tmp_path):
+    workspace = _mypy_harness(monkeypatch, tmp_path, 2, "fatal error")
+    ok, note = fix.verify_mypy(workspace)
+    assert ok and "skipped" in note
+
+    # mypy itself not installable: CI stays the gate.
+    monkeypatch.setattr(fix, "pip_install", lambda *pkgs: False)
+    import builtins
+
+    real_import = builtins.__import__
+
+    def no_mypy(name, *args, **kwargs):
+        if name == "mypy":
+            raise ImportError(name)
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", no_mypy)
+    ok, note = fix.verify_mypy(workspace)
+    assert ok and "not installable" in note
+
+
+def test_verify_mypy_fails_open_without_a_pinned_commit(monkeypatch, tmp_path):
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    monkeypatch.setattr(fix, "changed_paths", lambda ws: ["vllm_ascend/x.py"])
+    ok, note = fix.verify_mypy(workspace)
+    assert ok and "no pinned vllm commit" in note
+
+
+def test_verify_mypy_can_be_disabled(monkeypatch, tmp_path):
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    monkeypatch.setenv(fix.MYPY_GATE_ENV, "0")
+    ok, note = fix.verify_mypy(workspace)
+    assert ok and "disabled" in note
+
+
+def test_verify_mypy_skips_when_no_python_files_changed(monkeypatch, tmp_path):
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    monkeypatch.setattr(fix, "changed_paths", lambda ws: ["docs/a.md"])
+    ok, note = fix.verify_mypy(workspace)
+    assert ok and "no changed python files" in note
+
+
+def test_apply_runs_one_mypy_gate_retry_and_pushes(monkeypatch, tmp_path):
+    # PR 25740's restore round: ruff and the targeted UT verification were
+    # green while CI mypy rejected the shim. The local mypy gate now hands
+    # its output to one bounded agent retry before the push.
+    calls = []
+    evidence = scan_file(tmp_path)
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    _apply_harness(monkeypatch, tmp_path, calls)
+    monkeypatch.setattr(fix, "load_fix_summary", lambda: {})
+
+    state = {"mypy_calls": 0}
+
+    def flaky_mypy(ws):
+        state["mypy_calls"] += 1
+        if state["mypy_calls"] == 1:
+            return False, 'vllm_ascend/hisparse/__init__.py:20: error: Module has no attribute "X"  [attr-defined]'
+        return True, "mypy clean"
+
+    monkeypatch.setattr(fix, "verify_mypy", flaky_mypy)
+
+    assert fix.apply_stage(7, 1, workspace, evidence) == 0
+
+    assert state["mypy_calls"] == 2
+    assert len(calls) == 2
+    assert "mypy gate rejected" in calls[1]
+    assert "attr-defined" in calls[1]
+    assert (evidence / "agent-trace-r1-retry.jsonl").exists()
+
+
+def test_apply_blocks_the_push_when_mypy_stays_red(monkeypatch, tmp_path):
+    calls = []
+    comments = []
+    pushed = []
+    evidence = scan_file(tmp_path)
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    _apply_harness(monkeypatch, tmp_path, calls)
+    monkeypatch.setattr(fix, "load_fix_summary", lambda: {})
+    monkeypatch.setattr(
+        fix,
+        "verify_mypy",
+        lambda ws: (False, 'x.py:1: error: Module has no attribute "X"  [attr-defined]'),
+    )
+    monkeypatch.setattr(fix, "comment", lambda pr, body: comments.append(body))
+    monkeypatch.setattr(fix, "git_net", lambda ws, *args, **kwargs: pushed.append(args) or "")
+
+    assert fix.apply_stage(7, 1, workspace, evidence) == 1
+    assert comments and "mypy" in comments[0]
+    assert "nothing was pushed" in comments[0]
+    assert not any(args[0] == "push" for args in pushed)
+
+
+def test_apply_refuses_runtime_changes_in_a_target_less_round(monkeypatch, tmp_path):
+    # PR 25740's deletion round: a pre-commit-only scan has no targets, so
+    # nothing would verify the fix, and the agent deleted a runtime shim.
+    calls = []
+    comments = []
+    pushed = []
+    evidence = scan_file(tmp_path, targets=[], precommit_failed=True)
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    _apply_harness(monkeypatch, tmp_path, calls)
+    monkeypatch.setattr(fix, "load_fix_summary", lambda: {})
+    monkeypatch.setattr(
+        fix,
+        "_runtime_semantic_changes",
+        lambda ws: ["vllm_ascend/hisparse/__init__.py"],
+    )
+    monkeypatch.setattr(fix, "comment", lambda pr, body: comments.append(body))
+    monkeypatch.setattr(fix, "git", lambda ws, *args, **kwargs: pushed.append(args) or "")
+
+    assert fix.apply_stage(7, 1, workspace, evidence) == 1
+    assert comments and "refused to push" in comments[0]
+    assert "vllm_ascend/hisparse/__init__.py" in comments[0]
+    assert "type: ignore[attr-defined]" in comments[0]
+    assert (evidence / "runtime-guard.md").exists()
+    assert not any(args[0] == "push" for args in pushed)
+
+
+def test_apply_allows_comment_only_runtime_edits_in_a_target_less_round(monkeypatch, tmp_path):
+    calls = []
+    evidence = scan_file(tmp_path, targets=[], precommit_failed=True)
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    _apply_harness(monkeypatch, tmp_path, calls)
+    monkeypatch.setattr(fix, "load_fix_summary", lambda: {})
+    monkeypatch.setattr(fix, "_runtime_semantic_changes", lambda ws: [])
+
+    assert fix.apply_stage(7, 1, workspace, evidence) == 0
+    assert not (evidence / "runtime-guard.md").exists()
+
+
+def test_apply_runtime_guard_can_be_disabled(monkeypatch, tmp_path):
+    calls = []
+    evidence = scan_file(tmp_path, targets=[], precommit_failed=True)
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    _apply_harness(monkeypatch, tmp_path, calls)
+    monkeypatch.setattr(fix, "load_fix_summary", lambda: {})
+    monkeypatch.setattr(
+        fix,
+        "_runtime_semantic_changes",
+        lambda ws: ["vllm_ascend/hisparse/__init__.py"],
+    )
+    monkeypatch.setenv(fix.RUNTIME_GUARD_ENV, "0")
+
+    assert fix.apply_stage(7, 1, workspace, evidence) == 0

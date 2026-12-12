@@ -238,6 +238,7 @@ def build_fix_prompt(
     gate_retry: str = "",
     coverage_retry: str = "",
     workspace: Path | None = None,
+    gate_kind: str = "",
 ) -> str:
     """Build the agent prompt for one CI-fix round.
 
@@ -246,7 +247,9 @@ def build_fix_prompt(
     into the workspace's ``evidence/`` directory.  *workspace* is stated
     explicitly (and self-checked) because an agent that edits another checkout
     finishes "successfully" with an unchanged worktree, which the caller can
-    only read as a no-op.
+    only read as a no-op.  *gate_kind* names the local gate whose output
+    ``gate_retry`` carries (``pre-commit`` / ``mypy``) so the retry prompt
+    does not blame ruff for a mypy finding.
     """
     lines = [
         "You are fixing the failing CI of a vLLM Ascend main2main pull request.",
@@ -260,6 +263,17 @@ def build_fix_prompt(
         "  difference: branch with `vllm_version_is(\"<tag>\")` at the call/return",
         "  site, and make sure the fix changes the behaviour of the lane that",
         "  failed — a change that only affects the other lane is a no-op here.",
+        "- mypy runs in CI over vllm_ascend/, examples/ and tests/ even though",
+        "  the local gates here (ruff + the pre-commit hooks) never run it. When",
+        '  it flags `Module has no attribute "X"  [attr-defined]` on a',
+        "  module-attribute assignment, that assignment is usually a load-bearing",
+        "  compat shim bridging a vLLM rename — the tests depend on it. NEVER",
+        "  delete or hollow it out to silence mypy (check `git log -p` on the",
+        "  file first). Make it type-clean instead: append",
+        "  `# type: ignore[attr-defined]` to the flagged line (a comment cannot",
+        "  change runtime behaviour), or rewrite it as",
+        '  `module.__dict__["X"] = module.Y` (mypy does not check dict writes;',
+        "  the runtime effect is identical).",
         "- Do not touch .github/ workflows or configuration; when the root cause",
         "  lives there, report it in your summary instead of editing it.",
         "- Do not reformat unrelated code or add unrelated files.",
@@ -295,10 +309,20 @@ def build_fix_prompt(
             "Inspect it first (`git log --oneline -5`, `git show`) so you understand what",
             "was already tried — the failures below survived it, do not repeat the same fix.",
         ]
+    if not evidence.get("targets"):
+        lines += [
+            "",
+            "This round has NO test targets — the failing checks carry no pytest",
+            "failures, so the write-back would push without any test verification.",
+            "Keep the fix behaviour-preserving on runtime paths (comments,",
+            "`# type: ignore[...]`, docs): a semantic runtime change is refused",
+            "before the push. If the root cause genuinely needs runtime code, say",
+            "so in the summary item for that check instead of editing it.",
+        ]
     if gate_retry:
         lines += [
             "",
-            "The ruff/pre-commit gate rejected the current tree:",
+            f"The {gate_kind or 'ruff/pre-commit'} gate rejected the current tree:",
             "",
             gate_retry,
         ]
