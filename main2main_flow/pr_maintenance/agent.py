@@ -174,7 +174,10 @@ def no_changes_report(workspace: Path, entry: str, result, evidence_root: Path) 
 
 
 def build_prompt(
-    findings: list[dict], threads: list[dict], workspace: Path | None = None
+    findings: list[dict],
+    threads: list[dict],
+    workspace: Path | None = None,
+    gate_retry: str = "",
 ) -> str:
     """Build the agent prompt that addresses the collected feedback.
 
@@ -183,6 +186,11 @@ def build_prompt(
     with an unchanged worktree, which the caller can only read as a no-op
     (PR 25072: the summary claimed "Applied three targeted fixes" over a
     clean tree and nothing was pushed).
+
+    *gate_retry* carries the ruff output of a rejected first attempt so the
+    retry round knows exactly what the lint gate refused (the fix chain's
+    ``gate_retry`` convention; PR 25714's review rounds failed byte-identically
+    without it — the agent just rewrote the same ``try``-``except``-``pass``).
     """
     lines = [
         "You are resolving review feedback on a vLLM Ascend main2main pull request.",
@@ -214,6 +222,13 @@ def build_prompt(
         "Human review threads:",
         json.dumps(threads, indent=2, ensure_ascii=False),
     ]
+    if gate_retry:
+        lines += [
+            "",
+            "The ruff/pre-commit gate rejected the current tree:",
+            "",
+            gate_retry,
+        ]
     return "\n".join(lines)
 
 

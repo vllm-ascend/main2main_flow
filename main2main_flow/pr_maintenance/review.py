@@ -204,59 +204,81 @@ def resolve_review(pr: int, workspace: Path, findings: tuple[str, ...], actor: s
     # prompt) is folded back with a soft reset before "no changes" is decided.
     entry = entry_sha(workspace)
     ci_snapshot = snapshot_ci_config(workspace)
-    prompt = build_prompt(open_findings, threads, workspace=workspace)
-    try:
-        result = run_agent(prompt, workspace, os.environ.get("MAIN2MAIN_MODEL", DEFAULT_MODEL))
-    except subprocess.TimeoutExpired:
-        comment(pr, "[Bot]: review-resolution agent timed out; no changes were pushed.")
-        print("[main2main-pr] review agent timed out", file=sys.stderr)
-        return 1
-    except OSError as exc:
-        # A missing opencode binary (or any launch failure) must reach the PR
-        # as a comment, not escape as a traceback only visible in the job log.
-        comment(pr, f"[Bot]: review-resolution agent could not be launched.\n\n```\n{exc}\n```")
-        print(f"[main2main-pr] agent launch failed: {exc}", file=sys.stderr)
-        return 1
+    # One bounded gate-retry round: a ruff error that survives the auto-fix
+    # is fed back into a fresh agent run before the round is abandoned (the
+    # fix chain's gate_retry convention).  Two resolve-review rounds on PR
+    # 25714 failed byte-identically on a SIM105 whose fix ruff itself marks
+    # unsafe — without the gate output in the prompt the agent simply writes
+    # the same shape again, so a blind re-run buys nothing.
+    # MAIN2MAIN_REVIEW_GATE_RETRY=0 restores the single-shot gate.
+    gate_retries = 1 if os.environ.get("MAIN2MAIN_REVIEW_GATE_RETRY", "1") != "0" else 0
+    gate_retry = ""
+    result = None
+    for attempt in range(1 + gate_retries):
+        prompt = build_prompt(open_findings, threads, workspace=workspace,
+                              gate_retry=gate_retry)
+        try:
+            result = run_agent(prompt, workspace,
+                               os.environ.get("MAIN2MAIN_MODEL", DEFAULT_MODEL))
+        except subprocess.TimeoutExpired:
+            comment(pr, "[Bot]: review-resolution agent timed out; no changes were pushed.")
+            print("[main2main-pr] review agent timed out", file=sys.stderr)
+            return 1
+        except OSError as exc:
+            # A missing opencode binary (or any launch failure) must reach the PR
+            # as a comment, not escape as a traceback only visible in the job log.
+            comment(pr, f"[Bot]: review-resolution agent could not be launched.\n\n```\n{exc}\n```")
+            print(f"[main2main-pr] agent launch failed: {exc}", file=sys.stderr)
+            return 1
 
-    # The transcript is the only record of what the agent actually did; it is
-    # persisted even for a failing run (PR 24841's undiagnosable no-op).
-    write_trace(result.stdout, AGENT_SUMMARY_FILE.parent / "agent-trace.jsonl")
-    if result.returncode != 0:
-        detail = (result.stderr or result.stdout or "no output").strip()[-2000:]
-        comment(pr, f"[Bot]: review-resolution agent failed (exit {result.returncode}).\n\n```\n{detail}\n```")
-        print(
-            f"[main2main-pr] review agent failed (exit {result.returncode}): {detail[-500:]}",
-            file=sys.stderr,
-        )
-        return 1
+        # The transcript is the only record of what the agent actually did; it is
+        # persisted even for a failing run (PR 24841's undiagnosable no-op).  A
+        # gate-retry round gets its own file so the first evidence survives.
+        trace_name = ("agent-trace.jsonl" if attempt == 0
+                      else "agent-trace-retry.jsonl")
+        write_trace(result.stdout, AGENT_SUMMARY_FILE.parent / trace_name)
+        if result.returncode != 0:
+            detail = (result.stderr or result.stdout or "no output").strip()[-2000:]
+            comment(pr, f"[Bot]: review-resolution agent failed (exit {result.returncode}).\n\n```\n{detail}\n```")
+            print(
+                f"[main2main-pr] review agent failed (exit {result.returncode}): {detail[-500:]}",
+                file=sys.stderr,
+            )
+            return 1
 
-    # A commit the agent made itself hides its changes from `git status`.
-    recovered = recover_agent_commit(workspace, entry)
-    if recovered:
-        print(f"[main2main-pr] {recovered}", file=sys.stderr)
+        # A commit the agent made itself hides its changes from `git status`.
+        recovered = recover_agent_commit(workspace, entry)
+        if recovered:
+            print(f"[main2main-pr] {recovered}", file=sys.stderr)
 
-    # Revert forbidden CI edits but keep the agent's code changes.
-    blocked = drop_ci_changes(workspace, ci_snapshot)
-    if blocked:
-        comment(
-            pr,
-            "[Bot]: the review-resolution agent edited CI configuration "
-            f"({', '.join(blocked)}). Those edits were discarded and nothing was pushed; "
-            "CI changes need a human pull request.",
-        )
-        print(f"[main2main-pr] agent edited CI configuration: {', '.join(blocked)}", file=sys.stderr)
-        return 1
+        # Revert forbidden CI edits but keep the agent's code changes.
+        blocked = drop_ci_changes(workspace, ci_snapshot)
+        if blocked:
+            comment(
+                pr,
+                "[Bot]: the review-resolution agent edited CI configuration "
+                f"({', '.join(blocked)}). Those edits were discarded and nothing was pushed; "
+                "CI changes need a human pull request.",
+            )
+            print(f"[main2main-pr] agent edited CI configuration: {', '.join(blocked)}", file=sys.stderr)
+            return 1
 
-    # The agent's edits go through the same lint gate the fix command uses;
-    # auto-fixes ride along in the commit below.
-    ok, lint_note = lint_gate(workspace)
-    if not ok:
+        # The agent's edits go through the same lint gate the fix command uses;
+        # auto-fixes ride along in the commit below.
+        ok, lint_note = lint_gate(workspace)
+        if ok:
+            break
+        gate_retry = lint_note
+        print(f"[main2main-pr] ruff rejected attempt {attempt + 1} "
+              f"of {1 + gate_retries}: {lint_note.strip()[-500:]}", file=sys.stderr)
+    else:
+        suffix = " and one gate-retry round" if gate_retries else ""
         comment(
             pr,
             "[Bot]: the review-resolution agent's changes still fail ruff after the "
-            f"auto-fix; nothing was pushed.\n\n```\n{lint_note}\n```",
+            f"auto-fix{suffix}; nothing was pushed.\n\n```\n{gate_retry}\n```",
         )
-        print(f"[main2main-pr] ruff still fails: {lint_note.strip()[-500:]}", file=sys.stderr)
+        print(f"[main2main-pr] ruff still fails: {gate_retry.strip()[-500:]}", file=sys.stderr)
         return 1
 
     paths = changed_paths(workspace)

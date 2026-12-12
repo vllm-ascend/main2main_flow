@@ -314,6 +314,103 @@ def test_resolve_review_fails_when_the_agent_claims_fixes_but_changed_nothing(mo
     assert (tmp_path / "no-changes.md").exists()
 
 
+def test_resolve_review_retries_once_when_the_lint_gate_rejects(monkeypatch, tmp_path):
+    """A surviving ruff error gets ONE bounded retry with the gate output in
+    the prompt (PR 25714: two rounds failed byte-identically on a SIM105 whose
+    auto-fix ruff itself marks unsafe — a blind re-run buys nothing)."""
+    order = []
+    prompts = []
+
+    class _TracedAgentResult(_AgentResult):
+        stdout = '{"e": 1}\n'
+
+    monkeypatch.setattr(review, "gh_json", lambda *args, **kwargs: pull())
+    monkeypatch.setattr(review, "prepare_workspace", lambda ws, payload: "abc123")
+    monkeypatch.setattr(review, "ai_findings", lambda pr, selected: [{"id": "F001", "comment_id": 1}])
+    monkeypatch.setattr(review, "human_threads", lambda pr: [])
+    monkeypatch.setattr(
+        review, "run_agent",
+        lambda prompt, ws, model=None: prompts.append(prompt) or _TracedAgentResult())
+    monkeypatch.setattr(review, "drop_ci_changes", lambda ws, snap: [])
+    monkeypatch.setattr(review, "changed_paths", lambda ws: ["feature.py"])
+    monkeypatch.setattr(review, "commit_changes", lambda ws, message: "newsha")
+    monkeypatch.setattr(review, "push_with_lease", lambda ws, ref, sha: order.append("push"))
+    monkeypatch.setattr(
+        review, "update_baseline_if_current", lambda ws: order.append("baseline") or (False, "not updated")
+    )
+    monkeypatch.setattr(review, "rearm_ci", lambda pr: order.append("rearm"))
+    monkeypatch.setattr(review, "publish_review_outcome", lambda *args: order.append("publish"))
+    monkeypatch.setattr(review, "snapshot_ci_config", lambda ws: {})
+    monkeypatch.setattr(review, "AGENT_SUMMARY_FILE", tmp_path / "guide.json")
+    gate_results = [(False, "SIM105 use contextlib.suppress"), (True, "")]
+
+    def fake_gate(ws):
+        return gate_results.pop(0)
+
+    monkeypatch.setattr(review, "lint_gate", fake_gate)
+
+    assert review.resolve_review(7, tmp_path / "ws", (), "alice") == 0
+    assert order == ["push", "baseline", "rearm", "publish"]
+    assert len(prompts) == 2
+    assert "ruff/pre-commit gate rejected" not in prompts[0]
+    assert "ruff/pre-commit gate rejected" in prompts[1]
+    assert "SIM105" in prompts[1]
+    # The first round's evidence survives the retry.
+    assert (tmp_path / "agent-trace.jsonl").exists()
+    assert (tmp_path / "agent-trace-retry.jsonl").exists()
+
+
+def test_resolve_review_gives_up_after_the_gate_retry_also_fails(monkeypatch, tmp_path):
+    pushed = []
+    comments = []
+    calls = []
+    monkeypatch.setattr(review, "gh_json", lambda *args, **kwargs: pull())
+    monkeypatch.setattr(review, "prepare_workspace", lambda ws, payload: "abc123")
+    monkeypatch.setattr(review, "ai_findings", lambda pr, selected: [{"id": "F001", "comment_id": 1}])
+    monkeypatch.setattr(review, "human_threads", lambda pr: [])
+    monkeypatch.setattr(
+        review, "run_agent",
+        lambda prompt, ws, model=None: calls.append(prompt) or _AgentResult())
+    monkeypatch.setattr(review, "drop_ci_changes", lambda ws, snap: [])
+    monkeypatch.setattr(review, "changed_paths", lambda ws: ["feature.py"])
+    monkeypatch.setattr(review, "push_with_lease", lambda ws, ref, sha: pushed.append("push"))
+    monkeypatch.setattr(review, "comment", lambda pr, body: comments.append(body))
+    monkeypatch.setattr(review, "snapshot_ci_config", lambda ws: {})
+    monkeypatch.setattr(review, "AGENT_SUMMARY_FILE", tmp_path / "guide.json")
+    monkeypatch.setattr(review, "lint_gate", lambda ws: (False, "SIM105 remains"))
+
+    assert review.resolve_review(7, tmp_path / "ws", (), "alice") == 1
+    assert len(calls) == 2
+    assert "SIM105 remains" in calls[1]
+    assert pushed == []
+    assert comments and "still fail ruff" in comments[0]
+    assert "one gate-retry round" in comments[0]
+
+
+def test_resolve_review_gate_retry_opt_out_runs_single_shot(monkeypatch, tmp_path):
+    monkeypatch.setenv("MAIN2MAIN_REVIEW_GATE_RETRY", "0")
+    calls = []
+    comments = []
+    monkeypatch.setattr(review, "gh_json", lambda *args, **kwargs: pull())
+    monkeypatch.setattr(review, "prepare_workspace", lambda ws, payload: "abc123")
+    monkeypatch.setattr(review, "ai_findings", lambda pr, selected: [{"id": "F001", "comment_id": 1}])
+    monkeypatch.setattr(review, "human_threads", lambda pr: [])
+    monkeypatch.setattr(
+        review, "run_agent",
+        lambda prompt, ws, model=None: calls.append(prompt) or _AgentResult())
+    monkeypatch.setattr(review, "drop_ci_changes", lambda ws, snap: [])
+    monkeypatch.setattr(review, "changed_paths", lambda ws: ["feature.py"])
+    monkeypatch.setattr(review, "comment", lambda pr, body: comments.append(body))
+    monkeypatch.setattr(review, "snapshot_ci_config", lambda ws: {})
+    monkeypatch.setattr(review, "AGENT_SUMMARY_FILE", tmp_path / "guide.json")
+    monkeypatch.setattr(review, "lint_gate", lambda ws: (False, "SIM105 remains"))
+
+    assert review.resolve_review(7, tmp_path / "ws", (), "alice") == 1
+    assert len(calls) == 1
+    assert comments and "still fail ruff" in comments[0]
+    assert "gate-retry" not in comments[0]
+
+
 def test_resolve_review_folds_back_a_commit_the_agent_made_itself(monkeypatch, repo, tmp_path):
     """A self-committed fix must not be reported as "no code changes"."""
     order = []
