@@ -127,6 +127,16 @@ _ARTIFACT_TEXT_LIMIT = 4 * 1024 * 1024
 _SUMMARY_FAILED_RE = re.compile(r"^\s*FAILED:\s+(\S+)\s*$", re.M)
 # "FAILED tests/e2e/foo.py::test_bar" — pytest's own short summary.
 _PYTEST_FAILED_RE = re.compile(r"^FAILED\s+(tests/\S+)", re.M)
+# "ERROR tests/ut/foo.py" (optionally " - ImportError: ...") — a file that
+# died at collection: its tests never ran, so the line carries no case
+# granularity and the FILE is the target (a "ERROR tests/foo.py::test_x"
+# setup/teardown error keeps its node).  PR 25714: 17 files yielded 23
+# ERROR lines and zero FAILED lines of their own, so the scan routed no
+# target for any of them; the fix restored their imports, 7 previously
+# unrun tests went red only in the pushed head's full batch, and the
+# round completed "verified".  `\s*` up front: the self-hosted runner's
+# step output may indent the colored summary lines.
+_PYTEST_ERROR_RE = re.compile(r"^\s*ERROR\s+(tests/\S+)", re.M)
 # The vllm checkout inside a selected-tests job log:
 # "From https://github.com/vllm-project/vllm\n * tag v0.34.0 -> FETCH_HEAD"
 # (the verified main pin is fetched as a commit sha).
@@ -185,10 +195,17 @@ def _extract_failed_targets(text: str) -> list[str]:
     ``^FAILED`` regex never fired for either reason.  Missing that made every
     round produce zero targets and therefore no targeted verification at all
     (PR 24841).
+
+    Collection errors count too (PR 25714): a file that died at import
+    yields ``ERROR tests/ut/foo.py`` with no case granularity — the whole
+    file becomes a target, because its tests never ran and a fix that
+    repairs the import must re-run all of them, not just the tests some
+    other file failed.
     """
     text = _monitor().normalize_log(text)
     found = [m.group(1) for m in _SUMMARY_FAILED_RE.finditer(text)]
     found += [m.group(1) for m in _PYTEST_FAILED_RE.finditer(text)]
+    found += [m.group(1) for m in _PYTEST_ERROR_RE.finditer(text)]
     return [t for t in dict.fromkeys(found) if t.startswith("tests/")]
 
 

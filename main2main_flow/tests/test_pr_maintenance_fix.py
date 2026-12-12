@@ -92,6 +92,45 @@ def test_extract_failed_targets_reads_both_channels_and_dedups():
     ]
 
 
+def test_extract_failed_targets_reads_collection_errors_as_file_targets():
+    # PR 25714: 17 files died at import (23 ERROR lines, no FAILED lines of
+    # their own), so the scan routed zero targets for them.  The fix then
+    # restored the imports and 7 previously-unrun tests went red only in
+    # the pushed head's full batch — the round had "completed" verified.
+    # A nodeless ERROR line has no case granularity: the FILE is the
+    # target, and a node-bearing ERROR (setup/teardown) keeps its node.
+    text = (
+        "=== short test summary info ===\n"
+        "FAILED tests/ut/models/test_qwen4_exp_cache_config.py::test_layers - assert False\n"
+        "ERROR tests/ut/models/test_qwen4_exp_cache_config.py"
+        " - ImportError: cannot import name 'HISPARSE_RESIDENT_SUFFIX'\n"
+        "ERROR tests/ut/worker/test_attn_utils_v2.py\n"
+        "ERROR tests/ut/core/test_a.py::test_setup_died - Exception: boom\n"
+        "ERROR some/other/thing.py - whatever\n"
+    )
+    assert fix._extract_failed_targets(text) == [
+        "tests/ut/models/test_qwen4_exp_cache_config.py::test_layers",
+        "tests/ut/models/test_qwen4_exp_cache_config.py",
+        "tests/ut/worker/test_attn_utils_v2.py",
+        "tests/ut/core/test_a.py::test_setup_died",
+    ]
+
+
+def test_extract_failed_targets_survives_the_colored_collection_error():
+    # The real a9450873 cpu-ut log: the runner prints the colored short
+    # summary with possible leading whitespace, and a job whose ONLY
+    # failures are collection errors must still yield targets — otherwise
+    # the blind-content refusal fires on evidence the fix could verify.
+    text = (
+        "\x1b[36m\x1b[1m==================== short test summary info ====================\x1b[0m\n"
+        "  \x1b[31mERROR\x1b[0m tests/ut/models/test_qwen4_exp_cache_config.py"
+        " - ImportError: cannot import name 'HISPARSE_RESIDENT_SUFFIX'\n"
+        "  \x1b[31m==== \x1b[31m\x1b[1m0 failed\x1b[0m, \x1b[32m25565 passed\x1b[0m,"
+        " \x1b[31m\x1b[1m23 errors\x1b[0m\x1b[31m in 351.28s\x1b[0m\x1b[31m ====\x1b[0m\n"
+    )
+    assert fix._extract_failed_targets(text) == ["tests/ut/models/test_qwen4_exp_cache_config.py"]
+
+
 def test_extract_failed_targets_survives_the_colored_ci_log():
     # PR 24841: pytest runs with --color=yes, so `^FAILED` never matched and
     # the round produced zero targets -> verify skipped -> unverified push.
