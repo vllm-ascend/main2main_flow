@@ -2000,3 +2000,263 @@ def test_apply_runtime_guard_can_be_disabled(monkeypatch, tmp_path):
     monkeypatch.setenv(fix.RUNTIME_GUARD_ENV, "0")
 
     assert fix.apply_stage(7, 1, workspace, evidence) == 0
+
+
+# --- Guard set: verify the UTs importing the changed runtime modules (PR 25714) ---
+
+
+def _guard_workspace(tmp_path):
+    workspace = tmp_path / "ws"
+    (workspace / "tests" / "ut" / "hisparse").mkdir(parents=True)
+    (workspace / "tests" / "ut" / "ops").mkdir(parents=True)
+    (workspace / "tests" / "ut" / "hisparse" / "test_values.py").write_text(
+        "from vllm_ascend import hisparse\n\n\ndef test_device():\n    assert hisparse.DEVICE\n",
+        encoding="utf-8",
+    )
+    (workspace / "tests" / "ut" / "hisparse" / "test_submodule.py").write_text(
+        "import vllm_ascend.hisparse.submodule as sub\n", encoding="utf-8"
+    )
+    (workspace / "tests" / "ut" / "ops" / "test_ops.py").write_text("from vllm_ascend.ops import x\n", encoding="utf-8")
+    (workspace / "tests" / "ut" / "ops" / "test_sibling.py").write_text(
+        "from vllm_ascend.ops import y\n", encoding="utf-8"
+    )
+    (workspace / "tests" / "ut" / "test_unrelated.py").write_text("import json\n", encoding="utf-8")
+    return workspace
+
+
+def test_guard_set_matches_both_import_shapes(tmp_path):
+    """A package __init__ change reaches dotted, short-name and submodule imports."""
+    workspace = _guard_workspace(tmp_path)
+
+    guard = fix._guard_set_targets(workspace, ["vllm_ascend/hisparse/__init__.py"], {})
+
+    assert sorted(guard) == [
+        "tests/ut/hisparse/test_submodule.py",
+        "tests/ut/hisparse/test_values.py",
+    ]
+    # A leaf module only reaches its own dotted name and its short-name import.
+    assert fix._guard_set_targets(workspace, ["vllm_ascend/ops/x.py"], {}) == ["tests/ut/ops/test_ops.py"]
+    both = fix._guard_set_targets(workspace, ["vllm_ascend/hisparse/__init__.py", "vllm_ascend/ops/x.py"], {})
+    assert set(both) == {
+        "tests/ut/hisparse/test_submodule.py",
+        "tests/ut/hisparse/test_values.py",
+        "tests/ut/ops/test_ops.py",
+    }
+
+
+def test_guard_set_skips_non_runtime_and_root_package_changes(tmp_path):
+    workspace = _guard_workspace(tmp_path)
+    assert fix._guard_set_targets(workspace, ["tests/ut/ops/test_ops.py", "docs/x.md"], {}) == []
+    # The root package's __init__ matches every test; the full cpu-ut batch
+    # is the only meaningful verification for it.
+    assert fix._guard_set_targets(workspace, ["vllm_ascend/__init__.py"], {}) == []
+    assert fix._guard_set_targets(workspace, [], {}) == []
+
+
+def test_guard_set_excludes_files_that_already_carry_a_failed_target(tmp_path):
+    workspace = _guard_workspace(tmp_path)
+    scan = {"targets": ["tests/ut/hisparse/test_values.py::test_device"]}
+
+    guard = fix._guard_set_targets(workspace, ["vllm_ascend/hisparse/__init__.py"], scan)
+
+    assert guard == ["tests/ut/hisparse/test_submodule.py"]
+
+
+def test_guard_set_can_be_disabled(monkeypatch, tmp_path):
+    monkeypatch.setenv(fix.GUARD_SET_ENV, "0")
+    assert fix._guard_set_targets(_guard_workspace(tmp_path), ["vllm_ascend/hisparse/__init__.py"], {}) == []
+
+
+def test_guard_set_caps_the_broadest_import_at_the_most_related_files(tmp_path, capsys):
+    workspace = tmp_path / "ws"
+    ut = workspace / "tests" / "ut"
+    ut.mkdir(parents=True)
+    (ut / "test_hisparse.py").write_text("from vllm_ascend import hisparse\n", encoding="utf-8")
+    for i in range(fix.GUARD_SET_MAX_FILES + 3):
+        (ut / f"test_generic_{i:02d}.py").write_text("import vllm_ascend.hisparse\n", encoding="utf-8")
+
+    guard = fix._guard_set_targets(workspace, ["vllm_ascend/hisparse/__init__.py"], {})
+
+    assert len(guard) == fix.GUARD_SET_MAX_FILES
+    # The directly related file survives the cap; the alphabetical tail drops.
+    assert "tests/ut/test_hisparse.py" in guard
+    assert "tests/ut/test_generic_14.py" not in guard
+    assert "capped" in capsys.readouterr().err
+
+
+def test_route_for_verification_adds_the_guard_set_to_every_version_leg(monkeypatch, tmp_path):
+    """Guard files have no failing version, so they ride on every leg."""
+    workspace = _stub_workspace(tmp_path)
+    monkeypatch.setattr(fix, "FIX_DIR", tmp_path / "fix")
+    monkeypatch.delenv("GITHUB_OUTPUT", raising=False)
+    routed = []
+
+    def fake_route(ws, targets, list_name="failed-targets.txt"):
+        routed.append((list_name, list(targets)))
+        return [
+            {
+                "runner": "cpu",
+                "tests": " ".join(sorted(targets)),
+                "num_npus": 1,
+                "npu_type": "cpu",
+                "partition_name": "cpu-0",
+                "partition": "1-1",
+            }
+        ]
+
+    monkeypatch.setattr(fix, "_route_targets", fake_route)
+    guard = ["tests/ut/hisparse/test_values.py", "tests/ut/ops/test_x.py"]
+
+    groups, matrix, versions = fix._route_for_verification(workspace, _scoped_scan(), guard=guard)
+
+    assert [entry["vllm_version"] for entry in matrix] == ["978ffa43", "v0.34.0"]
+    for entry in matrix:
+        assert set(guard) <= set(json.loads(entry["test_groups"])[0]["tests"].split())
+    # Each version's routing input carries its own failed targets plus the guard.
+    assert routed[0][0] == "failed-targets-978ffa43.txt"
+    assert routed[0][1] == [
+        "tests/e2e/pull_request/one_card/test_t1.py",
+        "tests/e2e/pull_request/two_card/test_t4.py",
+        "tests/ut/hisparse/test_values.py",
+        "tests/ut/ops/test_x.py",
+    ]
+    assert routed[1][0] == "failed-targets-v0.34.0.txt"
+    # The legacy union output and the routing evidence both carry the guard.
+    assert set(guard) <= set(groups[0]["tests"].split())
+    assert (tmp_path / "fix" / "guard-set.txt").read_text(encoding="utf-8").splitlines() == guard
+    assert versions == ["978ffa43", "v0.34.0"]
+
+
+def test_route_for_verification_merges_the_guard_set_without_a_map(monkeypatch, tmp_path):
+    workspace = _stub_workspace(tmp_path)
+    monkeypatch.setattr(fix, "FIX_DIR", tmp_path / "fix")
+    monkeypatch.delenv("GITHUB_OUTPUT", raising=False)
+    (workspace / "tests" / "ut" / "hisparse").mkdir(parents=True)
+    (workspace / "tests" / "ut" / "hisparse" / "test_values.py").write_text(
+        "from vllm_ascend import hisparse\n", encoding="utf-8"
+    )
+    scan = {"targets": ["tests/ut/test_a.py"], "vllm_versions": ["978ffa43", "v0.34.0"]}
+    guard = ["tests/ut/hisparse/test_values.py"]
+
+    groups, matrix, versions = fix._route_for_verification(workspace, scan, guard=guard)
+
+    assert set(groups[0]["tests"].split()) == {"tests/ut/test_a.py", "tests/ut/hisparse/test_values.py"}
+    for entry in matrix:
+        assert json.loads(entry["test_groups"]) == groups
+    assert versions == ["978ffa43", "v0.34.0"]
+
+
+def test_route_for_verification_without_a_guard_set_stays_byte_compatible(monkeypatch, tmp_path):
+    workspace = _stub_workspace(tmp_path)
+    monkeypatch.setattr(fix, "FIX_DIR", tmp_path / "fix")
+    monkeypatch.delenv("GITHUB_OUTPUT", raising=False)
+    scan = {"targets": ["tests/ut/test_a.py"], "vllm_versions": ["v0.34.0"]}
+
+    groups, matrix, versions = fix._route_for_verification(workspace, scan)
+
+    assert groups[0]["tests"] == "tests/ut/test_a.py"
+    assert not (tmp_path / "fix" / "guard-set.txt").exists()
+
+
+def test_apply_verifies_the_guard_set_in_a_target_less_round(monkeypatch, tmp_path, capsys):
+    """A target-less round with runtime edits is verified, not refused, when
+    tests/ut files import the changed modules ? the related UTs become the
+    verification targets (PR 25714's stale-assertion shape never reaches the
+    push unverified)."""
+    calls = []
+    evidence = scan_file(tmp_path, targets=[], precommit_failed=True)
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    _apply_harness(monkeypatch, tmp_path, calls)
+    monkeypatch.setattr(fix, "load_fix_summary", lambda: {})
+    monkeypatch.setattr(fix, "FIX_DIR", tmp_path / "fix")
+    monkeypatch.setattr(fix, "_runtime_semantic_changes", lambda ws: ["vllm_ascend/hisparse/__init__.py"])
+    monkeypatch.setattr(
+        fix,
+        "_guard_set_targets",
+        lambda ws, changed, scan: ["tests/ut/hisparse/test_values.py"],
+    )
+    routed = []
+
+    def fake_route(ws, targets, list_name="failed-targets.txt"):
+        routed.append(list(targets))
+        return [
+            {
+                "runner": "linux-amd64-cpu-2-hk",
+                "tests": " ".join(targets),
+                "num_npus": 1,
+                "npu_type": "cpu",
+                "partition_name": "cpu-0",
+                "partition": "1-1",
+            }
+        ]
+
+    monkeypatch.setattr(fix, "_route_targets", fake_route)
+
+    assert fix.apply_stage(7, 1, workspace, evidence) == 0
+
+    assert routed == [["tests/ut/hisparse/test_values.py"]]
+    result = json.loads(capsys.readouterr().out)
+    assert result["has_targets"] is True
+    assert result["guard_set"] == "tests/ut/hisparse/test_values.py"
+    assert not (evidence / "runtime-guard.md").exists()
+
+
+def test_apply_coverage_retry_names_the_guard_set_files(monkeypatch, tmp_path):
+    """The retry agent sees which previously-green tests import the modules it
+    changed, so it can update their assertions in the same round."""
+    calls = []
+    evidence = scan_file(tmp_path, checks=_lane_scan()["checks"])
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    _apply_harness(monkeypatch, tmp_path, calls)
+    monkeypatch.setattr(fix, "load_fix_summary", lambda: {})
+    monkeypatch.setattr(fix, "FIX_DIR", tmp_path / "fix")
+    monkeypatch.setattr(fix, "_runtime_semantic_changes", lambda ws: ["vllm_ascend/hisparse/__init__.py"])
+    monkeypatch.setattr(
+        fix,
+        "_guard_set_targets",
+        lambda ws, changed, scan: ["tests/ut/hisparse/test_values.py"],
+    )
+
+    assert fix.apply_stage(7, 1, workspace, evidence) == 0
+
+    assert len(calls) == 2
+    assert "tests/ut/hisparse/test_values.py" in calls[1]
+    assert "previously-green" in calls[1]
+
+
+def test_apply_leaves_the_guard_set_out_when_no_runtime_module_changed(monkeypatch, tmp_path):
+    """A comment-only or test-only fix adds no guard targets to the routing."""
+    calls = []
+    evidence = scan_file(tmp_path)
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    _apply_harness(monkeypatch, tmp_path, calls)
+    monkeypatch.setattr(fix, "load_fix_summary", lambda: {})
+    routed = []
+
+    def fake_route(ws, targets, list_name="failed-targets.txt"):
+        routed.append(list(targets))
+        return [
+            {
+                "runner": "linux-amd64-cpu-2-hk",
+                "tests": " ".join(targets),
+                "num_npus": 1,
+                "npu_type": "cpu",
+                "partition_name": "cpu-0",
+                "partition": "1-1",
+            }
+        ]
+
+    monkeypatch.setattr(fix, "_route_targets", fake_route)
+
+    assert fix.apply_stage(7, 1, workspace, evidence) == 0
+
+    assert routed == [["tests/e2e/foo.py::test_bar"]]
+
+
+def test_build_fix_prompt_carries_the_guard_set_rule():
+    prompt = agent.build_fix_prompt({"digest": "d"}, 1)
+    assert "previously-green" in prompt
+    assert "tests/ut" in prompt

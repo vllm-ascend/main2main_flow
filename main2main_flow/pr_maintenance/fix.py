@@ -1590,6 +1590,106 @@ def _runtime_semantic_changes(workspace: Path) -> list[str]:
     return semantic
 
 
+# --- Guard set: run the UTs importing the changed runtime modules (PR 25714) ---
+#
+# The failed-target set only proves what CI already ran red.  PR 25714: the
+# fix restored a compat shim 17 collection-broken files depended on, the
+# targeted verification re-ran the 61 failed nodes and went green, and the
+# pushed head then failed the FULL cpu-ut batch on 7 previously-green tests
+# asserting the values the shim now maps differently (`.hisparse_resident`
+# vs the new `.hisparse_device`).  The tests a fix newly affects are green
+# and therefore invisible to the failed-target routing.  The guard set
+# closes that hole statically: every ``tests/ut/**/test_*.py`` importing a
+# runtime module the fix changed rides along on every verification leg, so
+# a stale assertion fails BEFORE the push (round 2 then sees them as
+# ordinary failed targets and the agent updates the assertions).
+
+GUARD_SET_ENV = "MAIN2MAIN_FIX_GUARD_SET"
+# A cap keeps one broad import (a package __init__ or a leaf named "utils")
+# from turning the verification into a second full batch; the ranking below
+# keeps the most related files.
+GUARD_SET_MAX_FILES = 12
+
+
+def _module_import_patterns(path: str) -> list[tuple[re.Pattern, str]]:
+    """Regex/import-name pairs matching test code that imports *path*.
+
+    A changed ``vllm_ascend`` file is matched under two shapes: its dotted
+    module name (``import vllm_ascend.ops.x``, ``from vllm_ascend.ops.x
+    import y`` — and, for a package ``__init__``, any ``vllm_ascend.pkg.sub``
+    reference, because importing a submodule executes the package init), and
+    the short-name import of its leaf from the parent package
+    (``from vllm_ascend import hisparse``).  The root package's own
+    ``__init__`` matches every test in the tree and is skipped — only the
+    full cpu-ut batch can verify a change that broad.
+    """
+    norm = path.replace("\\", "/")
+    if not norm.startswith("vllm_ascend/") or not norm.endswith(".py"):
+        return []
+    parts = norm[len("vllm_ascend/") : -len(".py")].split("/")
+    if parts[-1] == "__init__":
+        parts = parts[:-1]
+    if not parts:
+        # The root package's own __init__ matches every test in the tree.
+        return []
+    module = "vllm_ascend." + ".".join(parts)
+    parent, _, leaf = module.rpartition(".")
+    return [
+        (re.compile(rf"\b{re.escape(module)}\b"), module),
+        (re.compile(rf"from\s+{re.escape(parent)}\s+import\s+\(?[^)\n#]*\b{re.escape(leaf)}\b"), module),
+    ]
+
+
+def _guard_set_targets(workspace: Path, changed: list[str], scan: dict) -> list[str]:
+    """``tests/ut`` files importing any runtime module the fix changed.
+
+    Files already carrying a failed target are not duplicated — they are
+    verified anyway.  The set is capped (``GUARD_SET_MAX_FILES``), most
+    related first: a test path sharing the module's names outranks an
+    incidental importer, so a broad import cannot crowd the directly
+    affected files out of the verification.  ``MAIN2MAIN_FIX_GUARD_SET=0``
+    restores the failed-targets-only verification.
+    """
+    if os.environ.get(GUARD_SET_ENV, "1").lower() in ("0", "false", "no", "off"):
+        return []
+    patterns: list[tuple[re.Pattern, str]] = []
+    for path in changed:
+        patterns.extend(_module_import_patterns(path))
+    if not patterns:
+        return []
+    excluded = {_node_file(target) for target in scan.get("targets") or []}
+    hits: dict[str, set[str]] = {}
+    for test in sorted((workspace / "tests" / "ut").rglob("test_*.py")):
+        rel = test.relative_to(workspace).as_posix()
+        if rel in excluded:
+            continue
+        try:
+            source = test.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        matched = {module for pattern, module in patterns if pattern.search(source)}
+        if matched:
+            hits[rel] = matched
+    if not hits:
+        return []
+
+    def rank(item: tuple[str, set[str]]) -> tuple[int, str]:
+        rel, matched = item
+        names = {part for module in matched for part in module.split(".")}
+        tokens = set(re.split(r"[^0-9a-z]+", rel.lower()))
+        return (-(len(names & tokens)), rel)
+
+    ranked = sorted(hits.items(), key=rank)
+    if len(ranked) > GUARD_SET_MAX_FILES:
+        print(
+            f"[main2main-pr] guard set capped at {GUARD_SET_MAX_FILES} of {len(ranked)} "
+            "importing test file(s); the most related ones were kept "
+            "(MAIN2MAIN_FIX_GUARD_SET=0 disables the guard set)",
+            file=sys.stderr,
+        )
+    return [rel for rel, _ in ranked[:GUARD_SET_MAX_FILES]]
+
+
 def _fail(pr: int, body: str, reason: str) -> int:
     """Comment the stage failure, echo it to the job log, and exit non-zero.
 
@@ -1626,7 +1726,9 @@ def _targets_list_name(version: str) -> str:
     return f"failed-targets-{safe}.txt"
 
 
-def _route_for_verification(workspace: Path, scan: dict) -> tuple[list[dict], list[dict], list[str]]:
+def _route_for_verification(
+    workspace: Path, scan: dict, guard: list[str] | None = None
+) -> tuple[list[dict], list[dict], list[str]]:
     """Route the failed targets, per vLLM version when the scan associated them.
 
     Returns ``(groups, verify_matrix, vllm_versions)``:
@@ -1641,9 +1743,26 @@ def _route_for_verification(workspace: Path, scan: dict) -> tuple[list[dict], li
     * ``vllm_versions`` stays the flat version list for the same legacy
       consumers.
 
+    *guard* is the round's guard set — ``tests/ut`` files importing the
+    runtime modules the fix changed.  Guard files have no failing version
+    to be attributed to, so they ride on EVERY version leg (the same
+    conservative rule an unattributable failed target gets); they are
+    recorded in ``guard-set.txt`` next to the routing evidence so a
+    reviewer can see why the verification ran more than the failures.
+
     ``MAIN2MAIN_FIX_SCOPED_VERSIONS=0`` restores the cross product: every
     version verifies the union of the failed targets.
     """
+    guard = list(guard or [])
+    if guard:
+        list_file = FIX_DIR / "guard-set.txt"
+        list_file.parent.mkdir(parents=True, exist_ok=True)
+        list_file.write_text("\n".join(guard) + "\n", encoding="utf-8")
+        print(
+            f"[main2main-pr] apply: guard set adds {len(guard)} previously-green "
+            "test file(s) importing the changed modules to every verification leg",
+            file=sys.stderr,
+        )
     targets = list(scan.get("targets") or [])
     scoped = os.environ.get("MAIN2MAIN_FIX_SCOPED_VERSIONS", "1") != "0"
     mapping = _version_target_map(scan) if scoped else None
@@ -1651,10 +1770,12 @@ def _route_for_verification(workspace: Path, scan: dict) -> tuple[list[dict], li
         groups: list[dict] = []
         verify_matrix: list[dict] = []
         for version, version_targets in mapping.items():
-            if not version_targets:
-                # A version with no attributed target has nothing to verify.
+            merged = version_targets + [path for path in guard if path not in version_targets]
+            if not merged:
+                # A version with no attributed target and no guard file has
+                # nothing to verify.
                 continue
-            version_groups = _route_targets(workspace, version_targets, list_name=_targets_list_name(version))
+            version_groups = _route_targets(workspace, merged, list_name=_targets_list_name(version))
             verify_matrix.append(
                 {
                     "vllm_version": version,
@@ -1662,7 +1783,7 @@ def _route_for_verification(workspace: Path, scan: dict) -> tuple[list[dict], li
                 }
             )
             print(
-                f"[main2main-pr] apply: routed {len(version_targets)} target(s) on vllm@{version} "
+                f"[main2main-pr] apply: routed {len(merged)} target(s) on vllm@{version} "
                 f"into {len(version_groups)} group(s)",
                 file=sys.stderr,
             )
@@ -1670,7 +1791,8 @@ def _route_for_verification(workspace: Path, scan: dict) -> tuple[list[dict], li
         # Re-collapse so the legacy output stays one group per family with
         # the union of the tests, not one per (family, version).
         return _collapse_groups(groups), verify_matrix, list(mapping)
-    groups = _route_targets(workspace, targets)
+    merged = targets + [path for path in guard if path not in targets]
+    groups = _route_targets(workspace, merged)
     vllm_versions = list(scan.get("vllm_versions") or []) or [_read_pin(workspace)]
     union = json.dumps(groups, separators=(",", ":"))
     verify_matrix = [{"vllm_version": version, "test_groups": union} for version in vllm_versions]
@@ -1812,12 +1934,28 @@ def apply_stage(pr: int, round_no: int, workspace: Path, evidence_root: Path | N
                 "[main2main-pr] fix summary does not cover: " + ", ".join(missing),
                 file=sys.stderr,
             )
+            retry_lines = [f"- {name}" for name in missing]
+            # The guard set computed from the agent's own edits: tell it which
+            # previously-green tests import the modules it changed, so it can
+            # update their assertions in this round instead of spending the
+            # verification on them (PR 25714's seven stale `.hisparse_resident`
+            # assertions would have been caught here).
+            guard_hint = _guard_set_targets(workspace, _runtime_semantic_changes(workspace), scan)
+            if guard_hint:
+                retry_lines += [
+                    "",
+                    "These previously-green test files import the runtime modules your "
+                    "fix changed; they are verified together with the failed targets. "
+                    "If your fix changed a value they assert, update their expectations "
+                    "in this round:",
+                    *[f"- {path}" for path in guard_hint],
+                ]
             try:
                 coverage = run_agent(
                     build_fix_prompt(
                         scan,
                         round_no,
-                        coverage_retry="\n".join(f"- {name}" for name in missing),
+                        coverage_retry="\n".join(retry_lines),
                         workspace=workspace,
                     ),
                     workspace,
@@ -1897,18 +2035,31 @@ def apply_stage(pr: int, round_no: int, workspace: Path, evidence_root: Path | N
         body += "\n\n" + no_changes_report(workspace, entry, result, evidence_root)
         return _fail(pr, body, "the agent left no tree change; see no-changes.md")
 
+    # The guard set is computed BEFORE the commit: `changed_paths` reads the
+    # working tree, which the commit below empties.  It routes the tests/ut
+    # files importing the runtime modules this fix changed onto every
+    # verification leg, so a fix that touches source code is verified against
+    # its related UTs (PR 25714's stale-assertion round shipped without that).
+    runtime_semantic = _runtime_semantic_changes(workspace)
+    guard = _guard_set_targets(workspace, runtime_semantic, scan)
     if os.getenv(RUNTIME_GUARD_ENV, "1").lower() not in ("0", "false", "no", "off") and not scan.get("targets"):
         # PR 25740: a target-less (pre-commit-only) round routes no
         # verification, and "skipped counts as green" then ships runtime
         # edits untested — its round 2 deleted a compat shim this way.
-        runtime = _runtime_semantic_changes(workspace)
-        if runtime:
+        # A NON-EMPTY guard set makes the round verifiable after all: the
+        # importing tests/ut files become the verification targets below,
+        # so the runtime changes are tested (and repairable in round 2)
+        # instead of refused.  Only a change whose modules no UT imports
+        # is still refused — nothing in this chain could verify it.
+        runtime = runtime_semantic
+        if runtime and not guard:
             detail = "\n".join(
                 [
                     "# Runtime guard (target-less round)",
                     "",
                     "The fix modified runtime code while this round's scan carries",
-                    "no test targets to verify against. Nothing was pushed.",
+                    "no test targets to verify against, and no tests/ut file imports",
+                    "the changed modules (guard set empty). Nothing was pushed.",
                     "",
                     "Semantic runtime files:",
                     *[f"- {path}" for path in runtime],
@@ -1922,7 +2073,8 @@ def apply_stage(pr: int, round_no: int, workspace: Path, evidence_root: Path | N
             return _fail(
                 pr,
                 "[Bot]: main2main fix refused to push: this round had no test targets "
-                "to verify against, but the fix modified runtime code "
+                "to verify against and no tests/ut file imports the changed modules, "
+                "but the fix modified runtime code "
                 f"({', '.join(runtime)}).\n\n"
                 "A pre-commit-only repair must stay behaviour-preserving (comments, "
                 "`# type: ignore[...]`, docs) — the preferred shape for a mypy finding "
@@ -1941,7 +2093,7 @@ def apply_stage(pr: int, round_no: int, workspace: Path, evidence_root: Path | N
         # Routing runs before anything is published: an unroutable target
         # means the verification could never be targeted, so there is no
         # point leaving a branch behind.
-        groups, verify_matrix, vllm_versions = _route_for_verification(workspace, scan)
+        groups, verify_matrix, vllm_versions = _route_for_verification(workspace, scan, guard=guard)
         base_sha = _sync_fork_main(workspace)
         git_net(
             workspace,
@@ -1963,7 +2115,7 @@ def apply_stage(pr: int, round_no: int, workspace: Path, evidence_root: Path | N
     print(
         f"[main2main-pr] apply: published {verify_branch} ({new_sha[:12]}) on fork main "
         f"{base_sha[:12]}; {len(groups)} routed group(s) for {len(scan.get('targets', []))} target(s) "
-        f"over {len(verify_matrix)} version leg(s)",
+        f"+ {len(guard)} guard-set file(s) over {len(verify_matrix)} version leg(s)",
         file=sys.stderr,
     )
 
@@ -1983,6 +2135,7 @@ def apply_stage(pr: int, round_no: int, workspace: Path, evidence_root: Path | N
                 "head_repo": AUTO_HEAD_REPO,
                 "summary": summary[:4000],
                 "targets": "\n".join(scan.get("targets", []))[:4000],
+                "guard_set": "\n".join(guard)[:4000],
             }
         )
     )
