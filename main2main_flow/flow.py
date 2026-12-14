@@ -17,7 +17,8 @@ from pydantic import BaseModel
 from main2main_flow.interface_report.runtime import scan_for_flow
 from main2main_flow.interface_report.handoff import (load_report, load_assessment, qa_context,
                                                      validate_review, warn_handoff,
-                                                     record_gate_candidate,
+                                                     record_gate_candidate, interface_gate_mode,
+                                                     interface_risk_violations,
                                                      POTENTIAL_GATE_BLOCKS_FILE)
 from main2main_flow.scripts.agent.opencode_adapter import AdaptResult, run_opencode_adapter, run_opencode_review
 from main2main_flow.scripts.utils import ci_config_guard
@@ -967,6 +968,26 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
                     else:
                         runtime_issues.append(line)
                 if verdict == "pass" and not runtime_issues and not style_issues:
+                    # Enforce mode turns the mechanical risk signal into a hard
+                    # gate: a root the scan proved broken may not be a bare
+                    # no_change, even when the QA verdict is pass.  deferred and
+                    # insufficient_evidence remain valid escapes, so this only
+                    # rejects the one decision that contradicts the scan.
+                    enforce_blocks: list[str] = []
+                    if interface_gate_mode() == "enforce":
+                        enforce_blocks = interface_risk_violations(report, assessment)
+                        for reason in enforce_blocks:
+                            record_gate_candidate(step_dir, reason)
+                        if assessment is None and report is not None and report.roots:
+                            record_gate_candidate(
+                                step_dir,
+                                "adapter recorded no per-root decisions for the report")
+                            enforce_blocks.append(
+                                "adapter recorded no per-root decisions for the report")
+                    if enforce_blocks:
+                        ts_print(f"[adapter-qa] {step_id}: pass blocked by interface gate "
+                                 f"({len(enforce_blocks)} risk root(s) decided no_change)")
+                        return enforce_blocks, [], new_session_id
                     ts_print(f"[adapter-qa] {step_id}: pass")
                     return [], [], new_session_id
                 ts_print(f"[adapter-qa] {step_id}: fail — {len(runtime_issues)} "

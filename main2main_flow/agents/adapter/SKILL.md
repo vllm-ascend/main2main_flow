@@ -670,6 +670,27 @@ One line per `[runtime]` commit. `[bulk]` commits may share one summary
 line. Only coverage and a non-empty reason are checked — wording, verdict
 vocabulary and source references are judged by adapter-qa and e2e.
 
+Interface-assessment block (mechanical risk rules):
+
+The interface scan is a SECOND, complementary source of truth to the commit
+list: it mechanically resolves upstream/downstream call contracts and tags
+roots that are provably broken at this step. If `MAIN2MAIN_INTERFACE_GATE`
+is `enforce`, a root the scan marked `risk` (its evidence lists the changed
+upstream symbol and the vllm-ascend caller) MUST NOT get a bare `no_change`
+decision — that directly contradicts the mechanical signal and fails the
+step. Valid alternatives for such a root:
+
+- `adapted` — you changed vllm-ascend to match the new contract, with evidence
+- `deferred` — the break only lands in a LATER step of this run (cite the
+  step/target commit); then the later step must adapt it
+- `insufficient_evidence` — you could not verify the contract either way;
+  QA will treat it as an open question, not as proof of safety
+
+Do not re-verify the scan's symbol bindings from scratch: trust its
+`risk`/`compatible` verdict for the symbol, but DO verify the downstream
+caller really exists in vllm-ascend and still uses the old contract before
+deciding `adapted`/`deferred` — the scan is evidence, not an instruction.
+
 ## Last Step Only
 
 If {is_last_step}: check code-structure-guide.md freshness. If stale, write updated version as {step_dir}/{code_structure_guide_file}.

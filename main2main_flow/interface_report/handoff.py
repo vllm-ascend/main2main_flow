@@ -7,10 +7,12 @@ import hashlib
 import json
 import os
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
-from main2main_flow.scripts.utils.utils import EACH_STEP_SUMMARY_FILE, ts_print
+from main2main_flow.scripts.utils.utils import (
+    EACH_STEP_SUMMARY_FILE, INTERFACE_REPORT_DIR, ts_print,
+)
 
 
 GATE_MODES = ("off", "shadow", "enforce")
@@ -61,6 +63,42 @@ class Report:
     path: Path
     sha256: str
     roots: tuple[str, ...]
+    # root_cause_id -> risk findings from the JSON report.  The markdown only
+    # lists root IDs; the JSON carries the mechanical `status: risk` signal
+    # that an enforcing gate needs to reject a bare no_change.
+    roots_risk: dict[str, list[dict]] = field(default_factory=dict)
+
+
+_JSON_REPORT_FILE = "main2main-range-report.json"
+
+
+def _load_roots_risk(report: Path) -> dict[str, list[dict]]:
+    """Collect per-root `status == risk` findings from the sibling JSON report.
+
+    The JSON lives next to the markdown under ``report/`` in the interface scan
+    output directory.  Missing/unreadable JSON or a schema drift yields an
+    empty map: shadow mode stays advisory and enforce mode then has no
+    mechanical signal to block on, which is strictly safer than blocking on a
+    misparsed file.
+    """
+    json_path = report.parent / INTERFACE_REPORT_DIR / _JSON_REPORT_FILE
+    if not json_path.is_file():
+        return {}
+    try:
+        data = json.loads(json_path.read_text(encoding="utf-8"))
+        findings = data.get("findings") if isinstance(data, dict) else None
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return {}
+    if not isinstance(findings, list):
+        return {}
+    roots_risk: dict[str, list[dict]] = {}
+    for finding in findings:
+        if not isinstance(finding, dict) or finding.get("status") != "risk":
+            continue
+        root = finding.get("root_cause_id")
+        if isinstance(root, str):
+            roots_risk.setdefault(root, []).append(finding)
+    return roots_risk
 
 
 def load_report(path: str) -> Report | None:
@@ -79,7 +117,12 @@ def load_report(path: str) -> Report | None:
     roots = tuple(re.findall(r"^#{2,4} ([0-9a-f]{16})\b", text, re.MULTILINE))
     if len(roots) != len(set(roots)):
         raise ValueError("duplicate interface report root IDs")
-    return Report(report, hashlib.sha256(data).hexdigest(), roots)
+    return Report(
+        report,
+        hashlib.sha256(data).hexdigest(),
+        roots,
+        _load_roots_risk(report),
+    )
 
 
 def adapter_context(path: str, step_id: str, start: str, end: str) -> str:
@@ -190,6 +233,46 @@ def load_assessment(
         elif execution is not None:
             raise ValueError("execution_status is reserved for confirmed read-only needs_adaptation")
     return data
+
+
+def interface_risk_violations(
+    report: Report | None, assessment: dict | None,
+) -> list[str]:
+    """Return violations for roots the mechanical scan marked ``risk``.
+
+    The scan(class)-level analysis already proved an upstream contract break
+    with a downstream caller for these roots.  An adapter ``no_change`` on
+    such a root is therefore not a judgment call: it contradicts the mechanical
+    signal.  ``deferred`` (future step) and ``insufficient_evidence`` remain
+    valid escapes, so this is a check on ``no_change`` only.
+
+    Returns one human-readable line per offending root, empty when the
+    assessment is absent (the caller already surfaces that separately) or the
+    report carries no mechanical risk signal.
+    """
+    if report is None or not report.roots_risk or not assessment:
+        return []
+    violations: list[str] = []
+    for item in assessment.get("items", []):
+        if not isinstance(item, dict) or item.get("decision") != "no_change":
+            continue
+        root = item.get("root_cause_id")
+        findings = report.roots_risk.get(root) if isinstance(root, str) else None
+        if not findings:
+            continue
+        symbols = []
+        for finding in findings[:3]:
+            new = (finding.get("upstream") or {}).get("new") or {}
+            name = new.get("name") or new.get("file")
+            if name and name not in symbols:
+                symbols.append(str(name))
+        shown = ", ".join(symbols) if symbols else (root or "?")
+        violations.append(
+            f"root {root}: mechanical scan marked {len(findings)} risk finding(s) "
+            f"({shown}) but the adapter decided no_change; adapt, defer, or "
+            f"declare insufficient_evidence"
+        )
+    return violations
 
 
 def qa_context(
