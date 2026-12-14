@@ -17,6 +17,7 @@ PR-specific policy around it:
 
 from __future__ import annotations
 
+import contextlib
 import sys
 from pathlib import Path
 
@@ -83,10 +84,21 @@ def pre_rebase(workspace: Path) -> dict:
     Returns ``ok``/``mode``/``base_sha``/``moved`` (HEAD changed by the
     rebase) plus ``conflicts``/``rounds``/``head`` on success or ``detail``
     on failure.
+
+    Every line the rebase prints goes to stderr: pr_maintenance reserves
+    stdout for the JSON contracts the workflows read with jq.
     """
     base_sha = fetch_upstream(workspace)
     entry = git(workspace, "rev-parse", "HEAD").strip()
-    outcome = rebase_pr_branch(workspace, base_sha)
+    # baseline_rebase reports every step through ts_print, which writes to
+    # stdout — correct in the kickoff flow, whose stdout is the CI log, but
+    # fatal here: the fix chain's apply stage hands the workflow a single
+    # JSON document on stdout, and one stray line makes jq's parse fail
+    # inside $(...) in echo (invisible to set -euo pipefail) so every output
+    # reads as empty — run 49248150745's write-back cloned --branch "" that
+    # way (PR 25909).  Mirror the chatter to stderr.
+    with contextlib.redirect_stdout(sys.stderr):
+        outcome = rebase_pr_branch(workspace, base_sha)
     outcome["base_sha"] = base_sha
     outcome["moved"] = bool(outcome.get("ok")) and outcome.get("head", entry) != entry
     return outcome
@@ -154,7 +166,7 @@ def rebase(pr: int, workspace: Path, force: bool) -> int:
     new_sha = outcome["head"]
     # The fix survives the daily rebuild only through the baseline ref.
     _, baseline_note = update_baseline_if_current(workspace)
-    print(f"[main2main-pr] baseline: {baseline_note}")
+    print(f"[main2main-pr] baseline: {baseline_note}", file=sys.stderr)
     rearm_ci(pr)
     conflicts = ", ".join(outcome.get("conflicts") or []) or "none"
     comment(

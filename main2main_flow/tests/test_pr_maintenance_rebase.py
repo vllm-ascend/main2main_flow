@@ -193,6 +193,28 @@ def test_pre_rebase_carries_the_base_sha_through_a_failure(monkeypatch, repo):
     assert outcome["moved"] is False
 
 
+def test_pre_rebase_mirrors_the_rebase_chatter_to_stderr(monkeypatch, repo, capsys):
+    # Run 49248150745 (PR 25909): baseline_rebase's ts_print chatter landed
+    # on stdout ahead of the fix chain's JSON document, so the workflow's
+    # jq read every apply output as the empty string.  The chatter must land
+    # on stderr; pr_maintenance's stdout is reserved for JSON contracts.
+    def chatty(ws, sha):
+        print("[00:00:00.000] [baseline-rebase] replaying baseline aaa onto bbb")
+        return {"ok": True, "mode": "clean", "conflicts": [], "rounds": 0,
+                "pin": "v1", "head": "chatterhead"}
+
+    monkeypatch.setattr(rb, "fetch_upstream", lambda ws: "base1234")
+    monkeypatch.setattr(rb, "rebase_pr_branch", chatty)
+
+    outcome = rb.pre_rebase(repo)
+
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "[baseline-rebase]" in captured.err
+    assert outcome["ok"] is True
+    assert outcome["head"] == "chatterhead"
+
+
 # --- Rebase flow ---
 
 

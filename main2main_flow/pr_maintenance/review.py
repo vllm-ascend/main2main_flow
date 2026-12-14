@@ -349,7 +349,7 @@ def resolve_review(pr: int, workspace: Path, findings: tuple[str, ...], actor: s
             print(f"[main2main-pr] rebase-only push rejected: {exc}", file=sys.stderr)
             return 1
         _, baseline_note = update_baseline_if_current(workspace)
-        print(f"[main2main-pr] baseline: {baseline_note}")
+        print(f"[main2main-pr] baseline: {baseline_note}", file=sys.stderr)
         rearm_ci(pr)
         comment(
             pr,
@@ -384,7 +384,7 @@ def resolve_review(pr: int, workspace: Path, findings: tuple[str, ...], actor: s
 
     # The fix survives the daily rebuild only through the baseline ref.
     baseline_updated, baseline_note = update_baseline_if_current(workspace)
-    print(f"[main2main-pr] baseline: {baseline_note}")
+    print(f"[main2main-pr] baseline: {baseline_note}", file=sys.stderr)
 
     # A new head needs a fresh E2E; pr_test.yaml does not listen to synchronize.
     rearm_ci(pr)

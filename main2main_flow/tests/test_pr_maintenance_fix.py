@@ -980,6 +980,52 @@ def test_apply_fixes_and_publishes_the_verification_branch(monkeypatch, tmp_path
     assert not (workspace / "evidence").exists()
 
 
+def test_apply_stdout_carries_only_the_json_contract(monkeypatch, tmp_path, capsys):
+    # Run 49248150745 (PR 25909): the pre-rebase's ts_print chatter landed on
+    # stdout ahead of the JSON, so the workflow's jq read every output as the
+    # empty string — the verify job skipped on has-targets == '' and the
+    # write-back cloned --branch "".  Whatever a sub-chain prints now must
+    # land on stderr; stdout stays a single JSON document.
+    evidence = scan_file(tmp_path)
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    summary_path = tmp_path / "fix-summary.json"
+    summary_path.write_text(json.dumps({"summary": "fixed the flaky retry"}), encoding="utf-8")
+
+    def chatty_pre_rebase(ws):
+        print("[00:00:00.000] [baseline-rebase] replaying baseline aaa onto bbb")
+        return {"ok": True, "mode": "clean", "moved": False, "base_sha": "f" * 40,
+                "conflicts": [], "rounds": 0, "head": "n" * 40}
+
+    monkeypatch.setattr(fix, "gh_json", lambda args, payload=None: pull())
+    monkeypatch.setattr(fix, "pre_rebase", chatty_pre_rebase)
+    monkeypatch.setattr(fix, "prepare_workspace", lambda ws, payload, ref=None: "")
+    monkeypatch.setattr(fix, "snapshot_ci_config", lambda ws: {})
+    monkeypatch.setattr(fix, "run_agent", lambda prompt, ws, model: _AgentResult())
+    monkeypatch.setattr(fix, "drop_ci_changes", lambda ws, snap: [])
+    monkeypatch.setattr(fix, "lint_gate", lambda ws: (True, "ruff 0.14.0"))
+    monkeypatch.setattr(fix, "verify_precommit", lambda ws: (True, "pre-commit passed"))
+    monkeypatch.setattr(fix, "changed_paths", lambda ws: ["feature.py"])
+    monkeypatch.setattr(fix, "commit_changes", lambda ws, message: "newsha")
+    monkeypatch.setattr(fix, "load_fix_summary", lambda: {"summary": "fixed the flaky retry"})
+    monkeypatch.setattr(
+        fix, "_route_targets", lambda ws, targets: [{"runner": "linux-amd64-cpu-2-hk", "tests": " ".join(targets)}]
+    )
+    monkeypatch.setattr(fix, "_sync_fork_main", lambda ws: "basesha")
+    monkeypatch.setattr(fix, "git", lambda ws, *args, **kwargs: "")
+    monkeypatch.setattr(fix, "git_net", lambda ws, *args, **kwargs: "")
+    monkeypatch.setattr(fix, "FIX_SUMMARY_FILE", summary_path)
+
+    assert fix.apply_stage(7, 1, workspace, evidence) == 0
+
+    captured = capsys.readouterr()
+    # The rebase chatter was mirrored to stderr, never to the JSON stream.
+    assert "[baseline-rebase]" in captured.err
+    # A polluted stdout would make the workflow's jq read every field as "".
+    result = json.loads(captured.out)
+    assert result["verify_branch"] == "main2main/fix/7/r1"
+
+
 def _apply_harness(monkeypatch, tmp_path, calls):
     """Common monkeypatching for the apply-stage coverage tests."""
 
@@ -1684,6 +1730,24 @@ def test_writeback_reports_a_rejected_lease(monkeypatch):
 
     assert fix.writeback_stage(7, 1, "success", "abc", "main2main/fix/7/r1", "def", "42") == 1
     assert comments and "could not write the verified branch back" in comments[0]
+
+
+def test_writeback_refuses_an_empty_verify_branch(monkeypatch):
+    # Run 49248150745 (PR 25909): the apply outputs all arrived empty (a
+    # polluted stdout broke the workflow's jq extraction), the verify job
+    # had been skipped on an empty has-targets, and the write-back cloned
+    # --branch "" on every route.  An empty branch must now fail loudly
+    # before anything is pushed instead.
+    comments = []
+    prepared = []
+    monkeypatch.setattr(fix, "gh_json", lambda args, payload=None: pull())
+    monkeypatch.setattr(fix, "prepare_workspace", lambda ws, payload, ref=None: prepared.append(ref) or "")
+    monkeypatch.setattr(fix, "comment", lambda pr, body: comments.append(body))
+
+    assert fix.writeback_stage(7, 1, "skipped", "abc", "", "def", "42") == 1
+    assert prepared == []
+    assert comments and "output contract is broken" in comments[0]
+    assert "Nothing was pushed" in comments[0]
 
 
 # --- Local mypy gate + runtime guard (PR 25740) ---

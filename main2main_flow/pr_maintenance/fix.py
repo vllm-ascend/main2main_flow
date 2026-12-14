@@ -35,6 +35,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import io
 import json
 import os
@@ -1844,7 +1845,31 @@ def _uncovered_checks(scan: dict, summary: dict) -> list[str]:
 
 
 def apply_stage(pr: int, round_no: int, workspace: Path, evidence_root: Path | None = None) -> int:
-    """Fix the failures, verify the cheap gates, publish the verify branch."""
+    """Fix the failures, verify the cheap gates, publish the verify branch.
+
+    The workflow step captures this stage's stdout into ``$RESULT`` and reads
+    every field with ``jq``, so stdout belongs to the JSON document alone.
+    Any line printed before it makes jq's parse fail *inside* ``$(...)`` in
+    an ``echo`` — a failure ``set -euo pipefail`` never sees, because the
+    echo itself succeeds — and every output silently reads as the empty
+    string (run 49248150745: one ``[baseline-rebase]`` ts_print line from the
+    pre-rebase did exactly that; the verify job skipped on
+    ``has-targets == ''`` and the write-back cloned ``--branch ''``,
+    PR 25909).  The implementation therefore runs with stdout mirrored to
+    stderr — every subprocess in the chain is ``capture_output``d, so the
+    Python-level redirect covers them — and only the JSON itself is printed
+    to the real stdout.
+    """
+    with contextlib.redirect_stdout(sys.stderr):
+        outcome = _apply_stage(pr, round_no, workspace, evidence_root)
+    if isinstance(outcome, dict):
+        print(json.dumps(outcome))
+        return 0
+    return outcome
+
+
+def _apply_stage(pr: int, round_no: int, workspace: Path, evidence_root: Path | None) -> int | dict:
+    """Run the apply chain; return the output payload, or an exit code on failure."""
     evidence_root = evidence_root or EVIDENCE_DIR
     pull = gh_json([f"repos/{GITHUB_REPO}/pulls/{pr}"])
     eligible, reason = is_auto_pr(pull)
@@ -2154,27 +2179,22 @@ def apply_stage(pr: int, round_no: int, workspace: Path, evidence_root: Path | N
         file=sys.stderr,
     )
 
-    print(
-        json.dumps(
-            {
-                "ok": True,
-                "head_sha": scan.get("head_sha") or pull["head"]["sha"],
-                "pr_branch": pull["head"]["ref"],
-                "verify_branch": verify_branch,
-                "verify_sha": new_sha,
-                "test_groups": json.dumps(groups, separators=(",", ":")),
-                "verify_matrix": verify_matrix,
-                "has_targets": bool(groups),
-                "vllm_versions": json.dumps(vllm_versions),
-                "base_sha": base_sha,
-                "head_repo": AUTO_HEAD_REPO,
-                "summary": summary[:4000],
-                "targets": "\n".join(scan.get("targets", []))[:4000],
-                "guard_set": "\n".join(guard)[:4000],
-            }
-        )
-    )
-    return 0
+    return {
+        "ok": True,
+        "head_sha": scan.get("head_sha") or pull["head"]["sha"],
+        "pr_branch": pull["head"]["ref"],
+        "verify_branch": verify_branch,
+        "verify_sha": new_sha,
+        "test_groups": json.dumps(groups, separators=(",", ":")),
+        "verify_matrix": verify_matrix,
+        "has_targets": bool(groups),
+        "vllm_versions": json.dumps(vllm_versions),
+        "base_sha": base_sha,
+        "head_repo": AUTO_HEAD_REPO,
+        "summary": summary[:4000],
+        "targets": "\n".join(scan.get("targets", []))[:4000],
+        "guard_set": "\n".join(guard)[:4000],
+    }
 
 
 # --- Write-back stage ---
@@ -2227,6 +2247,25 @@ def writeback_stage(
 
     if verify_result not in ("success", "skipped"):
         return _report_verify_failure(pr, round_no, run_id)
+
+    if not verify_branch:
+        # The apply stage's output contract broke upstream of this job: its
+        # stdout reached the workflow polluted by non-JSON output, so jq read
+        # every field as empty (run 49248150745) — which also means the verify
+        # job may have been skipped on an empty has-targets, and this
+        # "skipped" verdict therefore proves nothing.  Pushing now would move
+        # the PR head on an unverified tree, so refuse loudly instead of
+        # cloning ``--branch ""`` and reporting a misleading "the PR head may
+        # have moved".
+        return _fail(
+            pr,
+            "[Bot]: main2main fix write-back refused: the verification branch name "
+            "arrived empty — the apply stage's output contract is broken, so the "
+            "targeted verification above may also have been silently skipped.\n\n"
+            "Nothing was pushed. Re-run `/main2main --fix` once the pipeline "
+            "failure behind this is fixed.",
+            "refused: empty verify branch (apply output contract broken)",
+        )
 
     pr_branch = pull["head"]["ref"]
     # The lease pins the PR head the scan saw; an empty value would silently
