@@ -45,6 +45,22 @@ def repo(tmp_path):
     return path
 
 
+@pytest.fixture(autouse=True)
+def _clean_pre_rebase(monkeypatch):
+    """Default every resolve-review test to a clean, unmoved pre-rebase.
+
+    The real pre-rebase is network git; the tests that care about it replace
+    this stub with their own ``monkeypatch.setattr`` (a test's own patch is
+    applied later and wins).
+    """
+    monkeypatch.setattr(
+        review, "pre_rebase",
+        lambda ws: {"ok": True, "mode": "clean", "moved": False,
+                    "base_sha": "f" * 40, "conflicts": [], "rounds": 0,
+                    "head": "n" * 40},
+    )
+
+
 # --- Prompt ---
 
 
@@ -494,3 +510,161 @@ def test_resolve_review_reports_a_launch_failure(monkeypatch, tmp_path):
 
     assert review.resolve_review(7, tmp_path / "ws", (), "alice") == 1
     assert comments and "could not be launched" in comments[0]
+
+
+# --- Pre-rebase (PR 25909: a stale branch fails CI no matter how good the fixes) ---
+
+
+def test_resolve_review_pre_rebases_and_snapshots_after_the_rebase(monkeypatch, tmp_path):
+    order = []
+    comments = []
+    monkeypatch.setattr(review, "gh_json", lambda *args, **kwargs: pull())
+    monkeypatch.setattr(review, "prepare_workspace", lambda ws, payload: "abc123")
+    monkeypatch.setattr(review, "ai_findings", lambda pr, selected: [{"id": "F001", "comment_id": 1}])
+    monkeypatch.setattr(review, "human_threads", lambda pr: [])
+    monkeypatch.setattr(
+        review, "pre_rebase",
+        lambda ws: order.append("rebase") or {
+            "ok": True, "mode": "rebased", "moved": True, "base_sha": "f" * 40,
+            "conflicts": ["vllm_ascend/ops/foo.py"], "rounds": 1, "head": "n" * 40,
+        },
+    )
+    # The CI snapshot must be taken AFTER the rebase: main-side .github/
+    # changes it brings in are the baseline, not "agent CI edits".
+    monkeypatch.setattr(
+        review, "snapshot_ci_config",
+        lambda ws: order.append("snapshot") or {})
+    monkeypatch.setattr(
+        review, "run_agent",
+        lambda prompt, ws, model=None: order.append("agent") or _AgentResult())
+    monkeypatch.setattr(review, "drop_ci_changes", lambda ws, snap: [])
+    monkeypatch.setattr(review, "changed_paths", lambda ws: ["feature.py"])
+    monkeypatch.setattr(review, "commit_changes", lambda ws, message: "newsha")
+    monkeypatch.setattr(review, "push_with_lease", lambda ws, ref, sha: order.append("push"))
+    monkeypatch.setattr(review, "update_baseline_if_current", lambda ws: (False, "not updated"))
+    monkeypatch.setattr(review, "rearm_ci", lambda pr: order.append("rearm"))
+    monkeypatch.setattr(review, "publish_review_outcome", lambda *args: order.append("publish"))
+    monkeypatch.setattr(review, "comment", lambda pr, body: comments.append(body))
+    monkeypatch.setattr(review, "AGENT_SUMMARY_FILE", tmp_path / "guide.json")
+
+    assert review.resolve_review(7, tmp_path / "ws", (), "alice") == 0
+    assert order[:3] == ["rebase", "snapshot", "agent"]
+    assert order[-3:] == ["push", "rearm", "publish"]
+    # A conflict the pre-rebase resolved is agent output on top of main —
+    # the PR comment says so instead of leaving it hidden in the history.
+    assert any("conflicts resolved" in body for body in comments)
+
+
+def test_resolve_review_publishes_a_rebase_only_head_when_the_agent_changes_nothing(
+        monkeypatch, tmp_path):
+    order = []
+    comments = []
+    monkeypatch.setattr(review, "gh_json", lambda *args, **kwargs: pull())
+    monkeypatch.setattr(review, "prepare_workspace", lambda ws, payload: "abc123")
+    monkeypatch.setattr(review, "ai_findings", lambda pr, selected: [{"id": "F001"}])
+    monkeypatch.setattr(review, "human_threads", lambda pr: [])
+    monkeypatch.setattr(
+        review, "pre_rebase",
+        lambda ws: {"ok": True, "mode": "rebased", "moved": True,
+                    "base_sha": "f" * 40, "conflicts": [], "rounds": 1,
+                    "head": "n" * 40})
+    monkeypatch.setattr(review, "run_agent", lambda prompt, ws, model=None: _AgentResult())
+    monkeypatch.setattr(review, "drop_ci_changes", lambda ws, snap: [])
+    monkeypatch.setattr(review, "changed_paths", lambda ws: [])
+    monkeypatch.setattr(review, "load_resolution", lambda: {"items": [], "summary": ""})
+    monkeypatch.setattr(review, "push_with_lease", lambda ws, ref, sha: order.append("push"))
+    monkeypatch.setattr(review, "update_baseline_if_current", lambda ws: (False, "not updated"))
+    monkeypatch.setattr(review, "rearm_ci", lambda pr: order.append("rearm"))
+    monkeypatch.setattr(review, "comment", lambda pr, body: comments.append(body))
+    monkeypatch.setattr(review, "snapshot_ci_config", lambda ws: {})
+    monkeypatch.setattr(review, "AGENT_SUMMARY_FILE", tmp_path / "guide.json")
+
+    assert review.resolve_review(7, tmp_path / "ws", (), "alice") == 0
+    assert order == ["push", "rearm"]
+    assert comments and "no review code changes were needed" in comments[0]
+    assert "rebased onto main@" in comments[0]
+
+
+def test_resolve_review_pushes_nothing_when_fixes_are_claimed_over_a_rebased_clean_tree(
+        monkeypatch, tmp_path):
+    """The rebase does not soften the PR-25072 hardening: a resolution that
+    claims fixes over a clean tree fails loudly, pushing nothing at all."""
+    pushed = []
+    comments = []
+    monkeypatch.setattr(review, "gh_json", lambda *args, **kwargs: pull())
+    monkeypatch.setattr(review, "prepare_workspace", lambda ws, payload: "abc123")
+    monkeypatch.setattr(review, "ai_findings", lambda pr, selected: [{"id": "F001"}])
+    monkeypatch.setattr(review, "human_threads", lambda pr: [])
+    monkeypatch.setattr(
+        review, "pre_rebase",
+        lambda ws: {"ok": True, "mode": "rebased", "moved": True,
+                    "base_sha": "f" * 40, "conflicts": [], "rounds": 1,
+                    "head": "n" * 40})
+    monkeypatch.setattr(review, "run_agent", lambda prompt, ws, model=None: _AgentResult())
+    monkeypatch.setattr(review, "drop_ci_changes", lambda ws, snap: [])
+    monkeypatch.setattr(review, "changed_paths", lambda ws: [])
+    monkeypatch.setattr(
+        review, "load_resolution",
+        lambda: {
+            "items": [{"id": "F001", "status": "fixed", "note": "done"}],
+            "summary": "applied the fixes",
+        },
+    )
+    monkeypatch.setattr(review, "push_with_lease", lambda ws, ref, sha: pushed.append("push"))
+    monkeypatch.setattr(review, "comment", lambda pr, body: comments.append(body))
+    monkeypatch.setattr(review, "snapshot_ci_config", lambda ws: {})
+    monkeypatch.setattr(review, "AGENT_SUMMARY_FILE", tmp_path / "guide.json")
+
+    assert review.resolve_review(7, tmp_path / "ws", (), "alice") == 1
+    assert pushed == []
+    assert comments and "lost, not applied" in comments[0]
+
+
+def test_resolve_review_stops_when_the_pre_rebase_cannot_be_resolved(monkeypatch, tmp_path):
+    comments = []
+    agent_prompts = []
+    monkeypatch.setattr(review, "gh_json", lambda *args, **kwargs: pull())
+    monkeypatch.setattr(review, "prepare_workspace", lambda ws, payload: "abc123")
+    monkeypatch.setattr(review, "ai_findings", lambda pr, selected: [{"id": "F001"}])
+    monkeypatch.setattr(review, "human_threads", lambda pr: [])
+    monkeypatch.setattr(
+        review, "pre_rebase",
+        lambda ws: {"ok": False, "mode": "conflict", "detail": "unresolvable",
+                    "base_sha": "f" * 40, "moved": False})
+    monkeypatch.setattr(
+        review, "run_agent",
+        lambda prompt, ws, model=None: agent_prompts.append(prompt) or _AgentResult())
+    monkeypatch.setattr(review, "comment", lambda pr, body: comments.append(body))
+
+    assert review.resolve_review(7, tmp_path / "ws", (), "alice") == 1
+    # The agent round is never burned on a branch that cannot verify.
+    assert agent_prompts == []
+    assert comments and "Run `/main2main --rebase` first" in comments[0]
+
+
+def test_resolve_review_pre_rebase_can_be_disabled(monkeypatch, tmp_path):
+    monkeypatch.setenv("MAIN2MAIN_REVIEW_PRE_REBASE", "0")
+    order = []
+    monkeypatch.setattr(
+        review, "pre_rebase",
+        lambda ws: order.append("rebase") or {"ok": True, "moved": False})
+    monkeypatch.setattr(review, "gh_json", lambda *args, **kwargs: pull())
+    monkeypatch.setattr(review, "prepare_workspace", lambda ws, payload: "abc123")
+    monkeypatch.setattr(review, "ai_findings", lambda pr, selected: [{"id": "F001", "comment_id": 1}])
+    monkeypatch.setattr(review, "human_threads", lambda pr: [])
+    monkeypatch.setattr(review, "run_agent", lambda prompt, ws, model=None: _AgentResult())
+    monkeypatch.setattr(review, "drop_ci_changes", lambda ws, snap: [])
+    monkeypatch.setattr(review, "changed_paths", lambda ws: ["feature.py"])
+    monkeypatch.setattr(review, "commit_changes", lambda ws, message: "newsha")
+    monkeypatch.setattr(review, "push_with_lease", lambda ws, ref, sha: order.append("push"))
+    monkeypatch.setattr(
+        review, "update_baseline_if_current", lambda ws: order.append("baseline") or (False, "not updated")
+    )
+    monkeypatch.setattr(review, "rearm_ci", lambda pr: order.append("rearm"))
+    monkeypatch.setattr(review, "publish_review_outcome", lambda *args: order.append("publish"))
+    monkeypatch.setattr(review, "snapshot_ci_config", lambda ws: {})
+    monkeypatch.setattr(review, "AGENT_SUMMARY_FILE", tmp_path / "guide.json")
+
+    assert review.resolve_review(7, tmp_path / "ws", (), "alice") == 0
+    assert "rebase" not in order
+    assert order == ["push", "baseline", "rearm", "publish"]

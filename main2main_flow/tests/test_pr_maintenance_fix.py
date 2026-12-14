@@ -29,6 +29,22 @@ class _AgentResult:
     stderr = ""
 
 
+@pytest.fixture(autouse=True)
+def _clean_pre_rebase(monkeypatch):
+    """Default every apply-stage test to a clean, unmoved pre-rebase.
+
+    The real pre-rebase is network git; the tests that care about it replace
+    this stub with their own ``monkeypatch.setattr`` (a test's own patch is
+    applied later and wins).
+    """
+    monkeypatch.setattr(
+        fix, "pre_rebase",
+        lambda ws: {"ok": True, "mode": "clean", "moved": False,
+                    "base_sha": "f" * 40, "conflicts": [], "rounds": 0,
+                    "head": "n" * 40},
+    )
+
+
 def check(name, conclusion, run_id, job_id, status="completed"):
     return {
         "name": name,
@@ -2260,3 +2276,82 @@ def test_build_fix_prompt_carries_the_guard_set_rule():
     prompt = agent.build_fix_prompt({"digest": "d"}, 1)
     assert "previously-green" in prompt
     assert "tests/ut" in prompt
+
+
+# --- Pre-rebase (PR 25909: the verify legs rebase onto a main snapshot, so a
+# --- stale branch is a guaranteed late failure past every agent round) ---
+
+
+def test_apply_pre_rebases_the_workspace_before_the_agent(monkeypatch, tmp_path):
+    calls = []
+    evidence = scan_file(tmp_path)
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    _apply_harness(monkeypatch, tmp_path, calls)
+    monkeypatch.setattr(
+        fix, "pre_rebase",
+        lambda ws: calls.append("rebase") or {
+            "ok": True, "mode": "rebased", "moved": True, "base_sha": "f" * 40,
+            "conflicts": ["tests/ut/models/qwen4_exp/test_hisparse.py"], "rounds": 1,
+            "head": "n" * 40,
+        },
+    )
+
+    assert fix.apply_stage(7, 1, workspace, evidence) == 0
+    # The agent works on the rebased tree, never before it.
+    assert calls[0] == "rebase"
+    assert calls[1]  # the agent prompt
+
+
+def test_apply_stops_when_the_pre_rebase_cannot_be_resolved(monkeypatch, tmp_path):
+    comments = []
+    calls = []
+    evidence = scan_file(tmp_path)
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    _apply_harness(monkeypatch, tmp_path, calls)
+    monkeypatch.setattr(
+        fix, "pre_rebase",
+        lambda ws: {"ok": False, "mode": "conflict", "detail": "unresolvable",
+                   "base_sha": "f" * 40, "moved": False})
+    monkeypatch.setattr(fix, "comment", lambda pr, body: comments.append(body))
+
+    assert fix.apply_stage(7, 1, workspace, evidence) == 1
+    # The agent round is never burned on a branch that cannot verify.
+    assert calls == []
+    assert comments and "Run `/main2main --rebase` first" in comments[0]
+
+
+def test_apply_round_two_also_pre_rebases(monkeypatch, tmp_path):
+    calls = []
+    evidence = scan_file(tmp_path, round=2)
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    _apply_harness(monkeypatch, tmp_path, calls)
+    monkeypatch.setattr(
+        fix, "pre_rebase",
+        lambda ws: calls.append("rebase") or {
+            "ok": True, "mode": "clean", "moved": False, "base_sha": "f" * 40,
+            "conflicts": [], "rounds": 0, "head": "n" * 40,
+        },
+    )
+
+    assert fix.apply_stage(7, 2, workspace, evidence) == 0
+    # Round 2 continues from the previous verify branch, and that branch is
+    # pre-rebased the same way — main may have moved during round 1.
+    assert calls[0] == "rebase"
+
+
+def test_apply_pre_rebase_can_be_disabled(monkeypatch, tmp_path):
+    monkeypatch.setenv("MAIN2MAIN_FIX_PRE_REBASE", "0")
+    calls = []
+    evidence = scan_file(tmp_path)
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    _apply_harness(monkeypatch, tmp_path, calls)
+    monkeypatch.setattr(
+        fix, "pre_rebase",
+        lambda ws: calls.append("rebase") or {"ok": True, "moved": False})
+
+    assert fix.apply_stage(7, 1, workspace, evidence) == 0
+    assert "rebase" not in calls

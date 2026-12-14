@@ -65,6 +65,7 @@ from .baseline_sync import update_baseline_if_current
 from .github import comment, gh_json, rearm_ci
 from .lint_guard import lint_gate, pip_install
 from .policy import AUTO_HEAD_REPO, GITHUB_REPO, is_auto_pr
+from .rebase import pre_rebase
 from .review import drop_ci_changes, snapshot_ci_config
 from .workspace import (
     PUSH_TIMEOUT,
@@ -1879,6 +1880,40 @@ def apply_stage(pr: int, round_no: int, workspace: Path, evidence_root: Path | N
                 f"[Bot]: main2main fix round {round_no} could not continue from `{previous}`.\n\n"
                 f"```\n{exc}\n```",
                 f"prepare workspace on {previous} failed: {exc}",
+            )
+
+    # Bring the workspace onto current main BEFORE the agent runs: the verify
+    # legs rebase the published branch onto a main snapshot (`_selected_tests
+    # .yaml` "Rebase on <base> snapshot", base_sha from fetch_upstream at
+    # publish time), so a stale branch is a guaranteed late failure.  Rebasing
+    # here puts the agent's fixes on the exact tree the verification will
+    # test, and a conflict is resolved by the same adapter-rebase rounds
+    # `/main2main --rebase` uses — instead of burning the agent round first
+    # and discovering the dead end at verification (PR 25909: round 1 fixed
+    # 85 targets, all 6 verify legs then died at "Rebase on main snapshot"
+    # one hour after upstream #24887 landed in the same file, and the round-2
+    # scan routed the whole chain to a manual `--rebase` nobody ran).
+    # Nothing is pushed here: the PR head still only moves at write-back.
+    if os.environ.get("MAIN2MAIN_FIX_PRE_REBASE", "1") != "0":
+        rebased = pre_rebase(workspace)
+        if not rebased["ok"]:
+            return _fail(
+                pr,
+                "[Bot]: main2main fix could not rebase the branch onto main before "
+                "fixing — the verification would fail the same way.\n\n"
+                f"- mode: `{rebased.get('mode', 'error')}`\n"
+                f"- detail: `{rebased.get('detail', 'unknown error')}`\n\n"
+                "Run `/main2main --rebase` first; re-invoke `/main2main --fix` "
+                "afterwards for whatever still fails.",
+                f"pre-rebase failed ({rebased.get('mode', 'error')}): "
+                f"{rebased.get('detail', '')}",
+            )
+        if rebased.get("moved"):
+            print(
+                f"[main2main-pr] pre-rebase: branch moved onto "
+                f"main@{rebased['base_sha'][:12]} (mode={rebased['mode']}, "
+                f"conflicts resolved: {len(rebased.get('conflicts') or [])})",
+                file=sys.stderr,
             )
 
     # The evidence rides inside the workspace so the agent can read it; it

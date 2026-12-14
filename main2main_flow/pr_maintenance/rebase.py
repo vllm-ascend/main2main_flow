@@ -9,7 +9,10 @@ PR-specific policy around it:
   ``use_fresh`` outcome is rolled back and reported as a failure;
 * pushing is ``--force-with-lease`` against the head the job checked out;
 * a successful push re-arms ``ci-run`` because ``pr_test.yaml`` does not run on
-  ``synchronize``.
+  ``synchronize``;
+* ``pre_rebase`` is the push-free, comment-free variant the fix and
+  resolve-review chains run BEFORE their agent rounds, so the agent works on
+  the tree the verification will rebase onto.
 """
 
 from __future__ import annotations
@@ -58,6 +61,35 @@ def rebase_pr_branch(workspace: Path, upstream_sha: str) -> dict:
         "pin": result.resolved_pin,
         "head": git(workspace, "rev-parse", "HEAD").strip(),
     }
+
+
+def pre_rebase(workspace: Path) -> dict:
+    """Rebase the checked-out workspace branch onto current upstream main.
+
+    Shared pre-step for the fix and resolve-review chains: the agent round
+    then runs on the rebased tree, which is the tree the verification legs
+    (fix) or the PR CI (resolve-review) will rebase onto the same base — a
+    branch that cannot rebase is a guaranteed late failure, discovered here
+    BEFORE an agent round is burned on it (PR 25909: the agent fixed 85
+    targets, all 6 verify legs then died at "Rebase on main snapshot"
+    because upstream #24887 had landed in the same file, and the fix work
+    was discarded).
+
+    On failure ``rebaseline``/``rebase_pr_branch`` have already restored the
+    checkout, so the caller may simply stop.  This never pushes and never
+    comments — the two callers disagree on both — so the remote PR head is
+    untouched and every caller's lease stays valid.
+
+    Returns ``ok``/``mode``/``base_sha``/``moved`` (HEAD changed by the
+    rebase) plus ``conflicts``/``rounds``/``head`` on success or ``detail``
+    on failure.
+    """
+    base_sha = fetch_upstream(workspace)
+    entry = git(workspace, "rev-parse", "HEAD").strip()
+    outcome = rebase_pr_branch(workspace, base_sha)
+    outcome["base_sha"] = base_sha
+    outcome["moved"] = bool(outcome.get("ok")) and outcome.get("head", entry) != entry
+    return outcome
 
 
 def rebase(pr: int, workspace: Path, force: bool) -> int:

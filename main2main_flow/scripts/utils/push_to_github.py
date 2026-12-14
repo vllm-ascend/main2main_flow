@@ -599,15 +599,45 @@ def _delete_old_main2main_branches(ascend_path: Path, head_fork: str,
             ts_print(f"[push]   failed to delete {b}, continuing")
 
 
-def _add_labels(github_repo: str, pr_number: str, labels: list[str]) -> None:
+def _labels_present(github_repo: str, pr_number: str, labels: list[str]) -> list[str]:
+    """Return the requested labels the PR is actually missing.
+
+    An unreadable answer cannot prove a label is there, so it reports every
+    requested label as missing — the caller then fails loudly instead of
+    trusting silence (PR 25909/25840: the label POST failed on every recent
+    auto PR and the warning was the only trace for a week).
+    """
+    result = subprocess.run(
+        ["gh", "api", f"/repos/{github_repo}/issues/{pr_number}/labels",
+         "-q", ".[].name"],
+        capture_output=True, text=True, timeout=60,
+    )
+    if result.returncode != 0:
+        return list(labels)
+    current = {name.strip() for name in result.stdout.splitlines() if name.strip()}
+    return [label for label in labels if label not in current]
+
+
+def _add_labels(github_repo: str, pr_number: str, labels: list[str]) -> str | None:
+    """Add *labels* to the PR; return None on success, the failure reason.
+
+    Use REST API (not `gh pr edit` — that hits GraphQL which requires
+    read:org scope).  POST with a JSON array of label names.
+    --input - is REQUIRED: without it `gh api` ignores stdin and sends a
+    nil body → 422 "Invalid request" (PRs then miss the PR label and
+    vllm-ascend's ci-gate fails with "Selected tests are required" —
+    PR #14376; the label was `ready-all`, now `main2main`).
+
+    A POST that failed every round is NOT accepted as the PR's state: the
+    repo's own labeler bot or a human may have added the label through
+    another route, so the actual labels are read back before failing.
+    Missing labels are a hard failure for the caller (a PR without
+    `main2main` never runs its CI — every recent auto PR waited hours for a
+    human to notice the silent warning; `DEV_SUBMITTER_TOKEN` has
+    pull-requests:write but lacks the issues write the label POST needs).
+    """
     if not labels:
-        return
-    # Use REST API (not `gh pr edit` — that hits GraphQL which requires
-    # read:org scope).  POST with a JSON array of label names.
-    # --input - is REQUIRED: without it `gh api` ignores stdin and sends a
-    # nil body → 422 "Invalid request" (PRs then miss the PR label and
-    # vllm-ascend's ci-gate fails with "Selected tests are required" —
-    # PR #14376; the label was `ready-all`, now `main2main`).
+        return None
     last_err = ""
     for attempt in range(1, 4):
         result = subprocess.run(
@@ -620,12 +650,22 @@ def _add_labels(github_repo: str, pr_number: str, labels: list[str]) -> None:
         )
         if result.returncode == 0:
             ts_print(f"[push] Labels added: {labels}")
-            return
+            return None
         last_err = result.stderr.strip()
         ts_print(f"[push] Label add attempt {attempt}/3 FAILED: {last_err}")
         if attempt < 3:
             time.sleep(15 * attempt)
-    ts_print(f"[push] Warning: Failed to add labels {labels}: {last_err}")
+    missing = _labels_present(github_repo, pr_number, labels)
+    if not missing:
+        ts_print(f"[push] Labels {labels} verified present on PR {pr_number} "
+                 "after failed POST attempts (added via another route).")
+        return None
+    ts_print(
+        f"::error::[push] Labels {missing} are MISSING on PR "
+        f"{github_repo}#{pr_number} — vllm-ascend's ci-gate will not run "
+        f"('Selected tests are required'). POST failed 3x: {last_err}"
+    )
+    return f"labels {missing} missing on PR {pr_number} after 3 attempts: {last_err}"
 
 
 def push_and_create_pr(
@@ -645,7 +685,11 @@ def push_and_create_pr(
     """Create a branch (or reuse current), push to fork, and open a GitHub PR.
 
     Returns the PR URL, or "" when preconditions are not met.
-    Raises subprocess.CalledProcessError on git/gh failure.
+    Raises subprocess.CalledProcessError on git/gh failure — including a
+    PR whose labels could not be applied and verified: without the
+    ``main2main`` label the PR's CI never runs, so the run fails loudly
+    instead of shipping a silently unlabelled PR (raised only after the
+    baseline write-back, which must not be lost to a label problem).
     """
     if not github_repo:
         ts_print("[push] GITHUB_REPO is empty, cannot create PR.", file=sys.stderr)
@@ -825,11 +869,12 @@ def push_and_create_pr(
         # immediate label POST can race that (user request 2026-09-13).
         # _add_labels retries on top of this.
         pr_number = pr_url.rstrip("/").rsplit("/", 1)[-1]
+        label_error: str | None = None
         if pr_number.isdigit():
             if labels is None:
                 labels = ["main2main"]
             time.sleep(10)
-            _add_labels(github_repo, pr_number, labels)
+            label_error = _add_labels(github_repo, pr_number, labels)
 
         # ---- persist PR URL ----
         pr_url_file = "/tmp/main2main/pr_url.txt"
@@ -868,6 +913,20 @@ def push_and_create_pr(
         keep_n = int(os.getenv("MAIN2MAIN_KEEP_BRANCHES", "3"))
         _delete_old_main2main_branches(ascend_path, head_fork,
                                         github_repo=github_repo, keep_n=keep_n)
+
+        # ---- label verdict ----
+        # Deliberately the LAST step: the PR is already up and the baseline
+        # ref above must survive a missing label, or the next run silently
+        # loses the accumulated adaptation (fresh mode).  Failing here turns
+        # the run red so the unlabelled PR is seen the same night instead of
+        # waiting hours for a human to notice CI never started.
+        if label_error:
+            raise subprocess.CalledProcessError(
+                1,
+                f"gh api --method POST /repos/{github_repo}/issues/{pr_number}/labels",
+                output=pr_url,
+                stderr=label_error,
+            )
 
     finally:
         # Only restore if we created a new branch from a different starting point

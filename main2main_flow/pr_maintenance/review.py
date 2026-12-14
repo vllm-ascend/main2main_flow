@@ -6,7 +6,11 @@ deterministic is owned here:
 * CI/tooling configuration is snapshotted before the run and restored after it
   (``ci_config_guard``), and the vLLM pin files are dropped too — review
   feedback is never a reason to rewrite ``.github/``;
-* nothing is pushed without a code change and a fresh lease;
+* the branch is pre-rebased onto current main before the agent runs (the
+  snapshot above is taken after that rebase), so the fixes land on the tree
+  the re-armed CI will verify;
+* nothing is pushed without a code change and a fresh lease — except a
+  rebase-only head, which is this command's own refresh of the PR;
 * a new head re-arms ``ci-run`` and a re-review, because ``pr_test.yaml`` does
   not run on ``synchronize``.
 """
@@ -47,6 +51,7 @@ from .github import (
 )
 from .lint_guard import lint_gate
 from .policy import AI_REVIEW_LABEL, GITHUB_REPO, is_auto_pr
+from .rebase import pre_rebase
 from .workspace import changed_paths, commit_changes, git, prepare_workspace, push_with_lease
 
 CI_GUARD_PHASE = "pr-maintenance-review"
@@ -198,6 +203,43 @@ def resolve_review(pr: int, workspace: Path, findings: tuple[str, ...], actor: s
         comment(pr, "[Bot]: no open AI-review findings or unresolved human review threads to address.")
         return 0
 
+    # Pre-rebase onto current main BEFORE the agent round: the PR CI the
+    # re-armed head triggers rebases onto a main snapshot before running, so
+    # a stale branch fails its CI no matter how good the review fixes are.
+    # The CI snapshot below is deliberately taken AFTER the rebase, so
+    # main-side `.github/` changes are part of the baseline rather than
+    # "agent CI edits" that would be reverted as forbidden.
+    # Nothing is pushed here — the rebase rides along in the single push at
+    # the end of this function.
+    rebased: dict | None = None
+    if os.environ.get("MAIN2MAIN_REVIEW_PRE_REBASE", "1") != "0":
+        outcome = pre_rebase(workspace)
+        if not outcome["ok"]:
+            comment(
+                pr,
+                "[Bot]: main2main review resolution could not rebase the branch "
+                "onto main before resolving — the pushed head would fail its CI "
+                "the same way.\n\n"
+                f"- mode: `{outcome.get('mode', 'error')}`\n"
+                f"- detail: `{outcome.get('detail', 'unknown error')}`\n\n"
+                "Run `/main2main --rebase` first; re-invoke the review "
+                "resolution afterwards.",
+            )
+            print(
+                f"[main2main-pr] pre-rebase failed ({outcome.get('mode', 'error')}): "
+                f"{outcome.get('detail', '')}",
+                file=sys.stderr,
+            )
+            return 1
+        if outcome.get("moved"):
+            rebased = outcome
+            print(
+                f"[main2main-pr] pre-rebase: branch moved onto "
+                f"main@{outcome['base_sha'][:12]} (mode={outcome['mode']}, "
+                f"conflicts resolved: {len(outcome.get('conflicts') or [])})",
+                file=sys.stderr,
+            )
+
     AGENT_SUMMARY_FILE.parent.mkdir(parents=True, exist_ok=True)
     AGENT_SUMMARY_FILE.unlink(missing_ok=True)
     # What the agent starts from: a commit it makes itself (against the
@@ -283,7 +325,40 @@ def resolve_review(pr: int, workspace: Path, findings: tuple[str, ...], actor: s
 
     paths = changed_paths(workspace)
     if not paths:
-        return _report_unchanged_tree(pr, workspace, entry, result, load_resolution())
+        # The agent wrote no code, but the pre-rebase may have moved the
+        # branch: this command also refreshes the PR onto main, so the
+        # rebase itself is published and CI re-armed instead of being
+        # silently dropped (PR 25909 sat unfixed for half a day because a
+        # needed rebase was only ever a comment away).  The PR-25072
+        # hardening still applies unchanged: a resolution claiming fixes
+        # over a clean tree fails loudly WITHOUT pushing anything.
+        resolution = load_resolution()
+        if not rebased:
+            return _report_unchanged_tree(pr, workspace, entry, result, resolution)
+        claimed = [
+            item.get("id", "?")
+            for item in resolution.get("items", [])
+            if isinstance(item, dict) and item.get("status") == "fixed"
+        ]
+        if claimed:
+            return _report_unchanged_tree(pr, workspace, entry, result, resolution)
+        try:
+            push_with_lease(workspace, pull["head"]["ref"], expected)
+        except RuntimeError as exc:
+            comment(pr, f"[Bot]: the rebased branch could not be pushed.\n\n```\n{exc}\n```")
+            print(f"[main2main-pr] rebase-only push rejected: {exc}", file=sys.stderr)
+            return 1
+        _, baseline_note = update_baseline_if_current(workspace)
+        print(f"[main2main-pr] baseline: {baseline_note}")
+        rearm_ci(pr)
+        comment(
+            pr,
+            "[Bot]: no review code changes were needed, but the branch was rebased "
+            f"onto main@{rebased['base_sha'][:12]} (mode `{rebased['mode']}`, conflicts: "
+            f"{', '.join(rebased.get('conflicts') or []) or 'none'}). E2E has been "
+            "requested on the new head.",
+        )
+        return 0
 
     try:
         new_sha = commit_changes(workspace, "chore: address main2main review feedback")
@@ -297,6 +372,15 @@ def resolve_review(pr: int, workspace: Path, findings: tuple[str, ...], actor: s
         comment(pr, f"[Bot]: review fixes were committed but the push was rejected.\n\n```\n{exc}\n```")
         print(f"[main2main-pr] push rejected: {exc}", file=sys.stderr)
         return 1
+    if rebased and rebased.get("conflicts"):
+        # With code changes the rebase is visible in the commit history, but
+        # a conflict resolution is agent output on top of main — say so.
+        comment(
+            pr,
+            "[Bot]: the branch was rebased onto main@"
+            f"{rebased['base_sha'][:12]} before the review fixes were applied "
+            f"(conflicts resolved: {', '.join(rebased['conflicts'])}).",
+        )
 
     # The fix survives the daily rebuild only through the baseline ref.
     baseline_updated, baseline_note = update_baseline_if_current(workspace)

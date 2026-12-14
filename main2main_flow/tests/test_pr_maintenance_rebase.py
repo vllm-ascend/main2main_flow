@@ -143,6 +143,56 @@ def test_rebase_pr_branch_reports_a_failed_rebase(monkeypatch, repo):
     assert outcome == {"ok": False, "mode": "guard_failed", "detail": "pin moved"}
 
 
+# --- Pre-rebase (the shared pre-step of the fix and resolve-review chains) ---
+
+
+def test_pre_rebase_reports_a_moved_branch(monkeypatch, repo):
+    monkeypatch.setattr(rb, "fetch_upstream", lambda ws: "base1234")
+    monkeypatch.setattr(
+        rb, "rebase_pr_branch",
+        lambda ws, sha: {"ok": True, "mode": "adapter", "conflicts": ["vllm_ascend/x.py"],
+                          "rounds": 1, "pin": "v1", "head": "movedhead"},
+    )
+
+    outcome = rb.pre_rebase(repo)
+
+    assert outcome["ok"] is True
+    assert outcome["base_sha"] == "base1234"
+    assert outcome["moved"] is True
+    assert outcome["head"] == "movedhead"
+    assert outcome["conflicts"] == ["vllm_ascend/x.py"]
+
+
+def test_pre_rebase_reports_an_unmoved_branch(monkeypatch, repo):
+    entry = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+    monkeypatch.setattr(rb, "fetch_upstream", lambda ws: "base1234")
+    monkeypatch.setattr(
+        rb, "rebase_pr_branch",
+        lambda ws, sha: {"ok": True, "mode": "clean", "conflicts": [],
+                          "rounds": 0, "head": entry},
+    )
+
+    outcome = rb.pre_rebase(repo)
+
+    assert outcome["ok"] is True
+    assert outcome["moved"] is False
+
+
+def test_pre_rebase_carries_the_base_sha_through_a_failure(monkeypatch, repo):
+    monkeypatch.setattr(rb, "fetch_upstream", lambda ws: "base1234")
+    monkeypatch.setattr(
+        rb, "rebase_pr_branch",
+        lambda ws, sha: {"ok": False, "mode": "exhausted", "detail": "unresolvable"},
+    )
+
+    outcome = rb.pre_rebase(repo)
+
+    assert outcome["ok"] is False
+    assert outcome["base_sha"] == "base1234"
+    # A failed rebase never claims to have moved anything.
+    assert outcome["moved"] is False
+
+
 # --- Rebase flow ---
 
 

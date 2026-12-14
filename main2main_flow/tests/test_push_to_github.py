@@ -461,3 +461,80 @@ def test_delete_branches_without_repo_keeps_legacy_path(monkeypatch, tmp_path: P
     # No gh pr list happened, and the fork branch listing still ran.
     assert not any("list" in a for a in calls)
     assert any("api" in a and any("branches" in arg for arg in a) for a in calls)
+
+
+# ---- _add_labels: a PR without the main2main label never runs CI, so the
+# ---- failure is loud (PRs 25909/25840 waited days on a silent warning)
+
+
+def _label_call(cmd, **kwargs):
+    """Classify a mocked ``gh`` call from _add_labels/_labels_present."""
+    args = list(cmd)
+    if "POST" in args:
+        return "post"
+    if "-q" in args:  # the GET verification read-back
+        return "get"
+    raise AssertionError(f"unexpected gh call: {args}")
+
+
+def test_add_labels_succeeds_on_the_first_post(monkeypatch) -> None:
+    posts: list[list[str]] = []
+
+    def fake_run(cmd, **kwargs):
+        if _label_call(cmd) == "post":
+            posts.append(list(cmd))
+            return _GhResult()
+        raise AssertionError("a successful POST must not need the GET read-back")
+
+    monkeypatch.setattr(push_to_github.subprocess, "run", fake_run)
+    assert push_to_github._add_labels("org/repo", "101", ["main2main"]) is None
+    assert len(posts) == 1
+    # --input - is REQUIRED: without it gh api sends a nil body → 422.
+    assert "--input" in posts[0]
+
+
+def test_add_labels_accepts_a_label_added_through_another_route(monkeypatch) -> None:
+    # The labeler bot or a human may have added the label while the POSTs
+    # were failing: the PR's actual state wins over the POST verdict.
+    calls: list[str] = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(_label_call(cmd, **kwargs))
+        if _label_call(cmd) == "post":
+            return _GhResult(returncode=1)
+        return _GhResult(stdout="main2main\n")
+
+    monkeypatch.setattr(push_to_github.subprocess, "run", fake_run)
+    monkeypatch.setattr(push_to_github.time, "sleep", lambda s: None)
+
+    assert push_to_github._add_labels("org/repo", "101", ["main2main"]) is None
+    # three POST attempts, then the GET verification
+    assert calls == ["post", "post", "post", "get"]
+
+
+def test_add_labels_fails_loudly_when_the_label_stays_missing(monkeypatch) -> None:
+    calls: list[str] = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(_label_call(cmd, **kwargs))
+        if _label_call(cmd) == "post":
+            return _GhResult(returncode=1)
+        return _GhResult(stdout="")  # GET works, the PR has no labels
+
+    monkeypatch.setattr(push_to_github.subprocess, "run", fake_run)
+    monkeypatch.setattr(push_to_github.time, "sleep", lambda s: None)
+
+    error = push_to_github._add_labels("org/repo", "101", ["main2main"])
+    assert error is not None
+    assert "main2main" in error
+    assert calls == ["post", "post", "post", "get"]
+
+
+def test_labels_present_treats_an_unreadable_list_as_all_missing(monkeypatch) -> None:
+    # An unreadable GET cannot prove a label is there, so it reports every
+    # requested label as missing — silence never reads as success.
+    monkeypatch.setattr(
+        push_to_github.subprocess, "run",
+        lambda cmd, **kwargs: _GhResult(returncode=1))
+
+    assert push_to_github._labels_present("org/repo", "101", ["main2main"]) == ["main2main"]
