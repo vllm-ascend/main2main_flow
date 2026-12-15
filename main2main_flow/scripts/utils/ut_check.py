@@ -757,6 +757,11 @@ def _build_ut_env(repo: Path, vllm_path: str | Path,
 
 _RELEASE_UT_BASELINE_FILE = Path(__file__).parent / "release_ut_baseline.json"
 
+# Cross-run main-lane baseline for ENVIRONMENT-shaped failures.  The per-run
+# snapshot below only knows what reproduced at kickoff; this file survives
+# across runs (see _main_env_baseline_entries / _env_baseline_matches).
+_MAIN_UT_ENV_BASELINE_FILE = Path(__file__).parent / "main_ut_env_baseline.json"
+
 # Main-lane base-tree known failures, recorded once per run while the
 # ascend tree is still pristine (run 38383045302: step-1 burned all 5
 # attempts on 11 failures the adapter proved pre-existing — rope-cache
@@ -891,6 +896,70 @@ def _failure_kind(line: str) -> str:
     if name.endswith(("Error", "Exception", "Interrupt", "Warning")):
         return name
     return "unknown"
+
+
+def _main_env_baseline_entries() -> list[dict]:
+    """Known ENVIRONMENT-shaped main-lane UT failures, persisted across runs.
+
+    The per-run snapshot (``base_ut_failures.json``) only exempts failures
+    that reproduced at kickoff — a flaky environment failure (the proxy
+    ``Could not import module "probe"`` spawn-path shape, or the engram
+    ``MagicMock`` dtype cases when no NPU is visible) flips between
+    "baseline-matched" and "new" from run to run, and a "new" copy burns
+    gate fix rounds.  This file survives across runs; each entry pins a
+    node or whole file PLUS the failure kind and a distinctive message
+    fragment, so a real regression that breaks the same node differently
+    still blocks (fail closed).  ``MAIN2MAIN_UT_ENV_BASELINE=0`` disables.
+    """
+    if os.environ.get("MAIN2MAIN_UT_ENV_BASELINE", "1").lower() in (
+            "0", "false", "no", "off"):
+        return []
+    try:
+        data = json.loads(
+            _MAIN_UT_ENV_BASELINE_FILE.read_text(encoding="utf-8"))
+        entries = data.get("excluded", [])
+    except Exception:
+        return []
+    if not isinstance(entries, list):
+        return []
+    return [e for e in entries if isinstance(e, dict)]
+
+
+def _env_baseline_matches(node: str, blob: str, entries: list[dict]) -> bool:
+    """True when a failure reproduces a known environment-shaped one.
+
+    ``node`` is the pytest node id, ``blob`` the summary line plus its
+    captured excerpt.  An entry matches when the node/file key matches
+    (exact node or whole file, same semantics as the per-run snapshot), the
+    failure kind agrees (or is unparseable), and — when the entry carries a
+    ``signature`` fragment — that fragment appears in ``blob``.  The
+    signature is what keeps a genuine regression visible: a real break on
+    the same node with a different message never matches, so this file
+    cannot silently exempt new code breakage.
+    """
+    if not entries:
+        return False
+    kind = _failure_kind(blob)
+    for entry in entries:
+        node_key = entry.get("node")
+        if not isinstance(node_key, str) or not node_key:
+            continue
+        if not _node_matches_baseline(node, {node_key}):
+            continue
+        expected_kind = entry.get("kind")
+        if isinstance(expected_kind, str) and expected_kind:
+            if kind != "unknown" and kind != expected_kind:
+                continue
+        signature = entry.get("signature")
+        if isinstance(signature, str) and signature:
+            if signature in blob:
+                return True
+            continue
+        # No signature fragment: a kind alone is still stricter than the
+        # per-run snapshot's node-only match.
+        if isinstance(expected_kind, str) and expected_kind:
+            return True
+    return False
 
 
 def _ut_shards() -> int:
@@ -1226,6 +1295,13 @@ def check_ut(repo: Path, vllm_path: str | Path | None = None,
     # an explicit set() disables the exemption (snapshot mode).
     main_baseline = (known_failures if known_failures is not None
                      else _load_main_baseline())
+    # Cross-run environment-shaped failures (probe import / MagicMock dtype
+    # shapes) that the per-run snapshot may have missed at kickoff.
+    env_baseline = _main_env_baseline_entries()
+    if env_baseline:
+        ts_print(f"[pre_ci] ut: {len(env_baseline)} known environment-shaped "
+                 f"failure(s) loaded from the cross-run baseline "
+                 f"(MAIN2MAIN_UT_ENV_BASELINE=0 disables)")
 
     # One pytest process PER SHARD over the CPU-UT files — upstream's cpu-UT
     # lane shape, so no per-file list can rot as upstream's tests evolve.
@@ -1407,6 +1483,10 @@ def check_ut(repo: Path, vllm_path: str | Path | None = None,
                 ex = _failure_excerpt(clean, line.strip())
                 if ex:
                     v += "\n" + ex
+                # Signature-guarded match against the cross-run env baseline
+                # needs the captured excerpt too (the proxy probe import only
+                # shows there, not in the pytest summary line).
+                blob = line.strip() + ("\n" + ex if ex else "")
                 if vllm_version and token in baseline:
                     baseline_violations.append(v)
                     continue
@@ -1416,6 +1496,14 @@ def check_ut(repo: Path, vllm_path: str | Path | None = None,
                         _failure_kind(line.strip()))
                     if _node_matches_baseline(token, main_baseline):
                         baseline_violations.append(v)
+                        continue
+                    if _env_baseline_matches(token, blob, env_baseline):
+                        baseline_violations.append(v)
+                        ts_print(
+                            f"[pre_ci] ut: [{label}] {token} reproduced a "
+                            f"known environment-shaped failure (kind="
+                            f"{_failure_kind(line.strip())}) — exempt "
+                            f"(MAIN2MAIN_UT_ENV_BASELINE=0 disables)")
                         continue
                 elif (_release_inherits_main_baseline()
                         and _node_matches_baseline(token, main_baseline)):
@@ -1434,6 +1522,17 @@ def check_ut(repo: Path, vllm_path: str | Path | None = None,
                         f"[pre_ci] ut: [{label}] {token} is in the base-tree "
                         f"snapshot but fails differently here "
                         f"({kind} vs {'/'.join(sorted(known))}) — blocking")
+                elif _env_baseline_matches(token, blob, env_baseline):
+                    # Release-lane copy of the same environment-shaped
+                    # failure — exempted here too (the release static file's
+                    # paths can drift: the proxy test moved out of
+                    # tests/ut/proxy/), so the gate sees one verdict per lane.
+                    baseline_violations.append(v)
+                    ts_print(
+                        f"[pre_ci] ut: [{label}] {token} reproduced a known "
+                        f"environment-shaped failure — exempt "
+                        f"(MAIN2MAIN_UT_ENV_BASELINE=0 disables)")
+                    continue
                 all_violations.append(v)
                 run_blocking += 1
             if res["exit"] != 0 and not res["timed_out"]:
@@ -1575,6 +1674,11 @@ def compute_base_ut_baseline(repo: Path, vllm_path: str | Path) -> dict | None:
             "0", "false", "no", "off"):
         ts_print("[pre_ci] ut: base-tree baseline disabled by env, skipping")
         return None
+    env_entries = _main_env_baseline_entries()
+    if env_entries:
+        ts_print(f"[pre_ci] ut: cross-run env baseline active with "
+                 f"{len(env_entries)} known environment-shaped failure(s) "
+                 f"({_MAIN_UT_ENV_BASELINE_FILE.name})")
     vllm_path = Path(vllm_path)
     if not (vllm_path / ".git").exists():
         ts_print(f"[pre_ci] ut: no vllm checkout at {vllm_path}, "

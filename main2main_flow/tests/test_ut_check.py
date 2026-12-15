@@ -1300,3 +1300,152 @@ def test_check_ut_reports_failed_release_install(tmp_path, monkeypatch):
 
     assert "release deps NOT installed" in result["detail"]
     assert "rc=1" in result["detail"]
+
+
+# --- cross-run environment-shaped baseline (2026-12-15) ----------------------
+# The per-run snapshot (base_ut_failures.json) only knows what reproduced at
+# kickoff; a flaky env failure (proxy `probe` import, engram MagicMock dtype)
+# flips between "baseline-matched" and "new" from run to run.  The checked-in
+# env baseline pins node/file + kind + SIGNATURE so the same shape stays
+# exempt across runs while a different message on the same node still blocks.
+
+def test_load_main_env_baseline_from_file(tmp_path, monkeypatch):
+    env_file = tmp_path / "env.json"
+    env_file.write_text(json.dumps({"excluded": [
+        {"node": "tests/ut/a.py", "kind": "TypeError",
+         "signature": "'MagicMock' and 'int'"}]}))
+    monkeypatch.setattr(ut_check, "_MAIN_UT_ENV_BASELINE_FILE", env_file)
+    assert ut_check._main_env_baseline_entries() == [
+        {"node": "tests/ut/a.py", "kind": "TypeError",
+         "signature": "'MagicMock' and 'int'"}]
+    # Missing/unreadable → empty, never an exception.
+    monkeypatch.setattr(ut_check, "_MAIN_UT_ENV_BASELINE_FILE",
+                        tmp_path / "nope.json")
+    assert ut_check._main_env_baseline_entries() == []
+    # Env kill switch.
+    monkeypatch.setenv("MAIN2MAIN_UT_ENV_BASELINE", "0")
+    assert ut_check._main_env_baseline_entries() == []
+
+
+def test_env_baseline_matches_signature_and_kind():
+    entries = [{"node": "tests/ut/proxy/test_proxy.py",
+                "kind": "AssertionError",
+                "signature": "Could not import module \"probe\""}]
+    blob = ('FAILED tests/ut/proxy/test_proxy.py::test_restart - '
+            'AssertionError: first line\n'
+            'ERROR: Error loading ASGI app. Could not import module "probe".')
+    assert ut_check._env_baseline_matches(
+        "tests/ut/proxy/test_proxy.py::test_restart", blob, entries)
+    # Whole-file key matches any node of that file.
+    assert ut_check._env_baseline_matches(
+        "tests/ut/proxy/test_proxy.py::test_other", blob, entries)
+
+
+def test_env_baseline_signature_mismatch_blocks():
+    entries = [{"node": "tests/ut/models/test_engram.py", "kind": "TypeError",
+                "signature": "'MagicMock' and 'int'"}]
+    blob = ("FAILED tests/ut/models/test_engram.py::test_x - TypeError: "
+            "unsupported operand type(s)")
+    assert not ut_check._env_baseline_matches(
+        "tests/ut/models/test_engram.py::test_x", blob, entries)
+
+
+def test_env_baseline_kind_mismatch_blocks():
+    entries = [{"node": "tests/ut/models/test_engram.py", "kind": "TypeError",
+                "signature": "'MagicMock' and 'int'"}]
+    blob = ("FAILED tests/ut/models/test_engram.py::test_x - ValueError: "
+            "'MagicMock' and 'int'")
+    assert not ut_check._env_baseline_matches(
+        "tests/ut/models/test_engram.py::test_x", blob, entries)
+
+
+def test_check_ut_env_baseline_exempts(tmp_path, monkeypatch):
+    fail = ("1 failed, 0 passed in 0.01s\n"
+            "FAILED tests/ut/test_a.py::test_b - AssertionError: "
+            "Could not import module \"probe\".\n")
+    repo, vllm, release, seen = _dual_lane_setup(
+        tmp_path, monkeypatch,
+        {"main": fail, "release": "1 passed in 0.01s\n"})
+    env_file = tmp_path / "main_ut_env_baseline.json"
+    env_file.write_text(json.dumps({"excluded": [
+        {"node": "tests/ut/test_a.py", "kind": "AssertionError",
+         "signature": "Could not import module \"probe\""}]}))
+    monkeypatch.setattr(ut_check, "_MAIN_UT_ENV_BASELINE_FILE", env_file)
+    result = check_ut(repo, vllm_path=vllm)
+    # Signature-matched env failure: reported in detail, never blocks.
+    assert result["violations"] == []
+    assert "baseline-matched" in result["detail"]
+    assert result["failed_nodes"] == ["tests/ut/test_a.py::test_b"]
+
+
+def test_check_ut_env_baseline_signature_mismatch_blocks(
+        tmp_path, monkeypatch):
+    # Same node, same kind, DIFFERENT message — a real regression must not
+    # ride the env baseline.
+    fail = ("1 failed, 0 passed in 0.01s\n"
+            "FAILED tests/ut/test_a.py::test_b - AssertionError: "
+            "worker died on port bind.\n")
+    repo, vllm, release, seen = _dual_lane_setup(
+        tmp_path, monkeypatch,
+        {"main": fail, "release": "1 passed in 0.01s\n"})
+    env_file = tmp_path / "main_ut_env_baseline.json"
+    env_file.write_text(json.dumps({"excluded": [
+        {"node": "tests/ut/test_a.py", "kind": "AssertionError",
+         "signature": "Could not import module \"probe\""}]}))
+    monkeypatch.setattr(ut_check, "_MAIN_UT_ENV_BASELINE_FILE", env_file)
+    result = check_ut(repo, vllm_path=vllm)
+    assert any("test_a.py::test_b" in v for v in result["violations"])
+
+
+def test_check_ut_env_baseline_kind_mismatch_blocks(tmp_path, monkeypatch):
+    fail = ("1 failed, 0 passed in 0.01s\n"
+            "FAILED tests/ut/test_a.py::test_b - ValueError: "
+            "Could not import module \"probe\".\n")
+    repo, vllm, release, seen = _dual_lane_setup(
+        tmp_path, monkeypatch,
+        {"main": fail, "release": "1 passed in 0.01s\n"})
+    env_file = tmp_path / "main_ut_env_baseline.json"
+    env_file.write_text(json.dumps({"excluded": [
+        {"node": "tests/ut/test_a.py", "kind": "AssertionError",
+         "signature": "Could not import module \"probe\""}]}))
+    monkeypatch.setattr(ut_check, "_MAIN_UT_ENV_BASELINE_FILE", env_file)
+    result = check_ut(repo, vllm_path=vllm)
+    assert any("test_a.py::test_b" in v for v in result["violations"])
+
+
+def test_check_ut_env_baseline_disabled_blocks(tmp_path, monkeypatch):
+    fail = ("1 failed, 0 passed in 0.01s\n"
+            "FAILED tests/ut/test_a.py::test_b - AssertionError: "
+            "Could not import module \"probe\".\n")
+    repo, vllm, release, seen = _dual_lane_setup(
+        tmp_path, monkeypatch,
+        {"main": fail, "release": "1 passed in 0.01s\n"})
+    env_file = tmp_path / "main_ut_env_baseline.json"
+    env_file.write_text(json.dumps({"excluded": [
+        {"node": "tests/ut/test_a.py", "kind": "AssertionError",
+         "signature": "Could not import module \"probe\""}]}))
+    monkeypatch.setattr(ut_check, "_MAIN_UT_ENV_BASELINE_FILE", env_file)
+    monkeypatch.setenv("MAIN2MAIN_UT_ENV_BASELINE", "0")
+    result = check_ut(repo, vllm_path=vllm)
+    assert any("test_a.py::test_b" in v for v in result["violations"])
+
+
+def test_check_ut_env_baseline_exempts_release_lane(tmp_path, monkeypatch):
+    # Main lane green, release lane reproduces the env shape: the release
+    # lane must be exempted by the cross-run env baseline even though the
+    # main lane never failed (nothing to inherit).
+    fail = ("1 failed, 0 passed in 0.01s\n"
+            "FAILED tests/ut/test_a.py::test_b - AssertionError: "
+            "Could not import module \"probe\".\n")
+    repo, vllm, release, seen = _dual_lane_setup(
+        tmp_path, monkeypatch,
+        {"main": "1 passed in 0.01s\n", "release": fail})
+    env_file = tmp_path / "main_ut_env_baseline.json"
+    env_file.write_text(json.dumps({"excluded": [
+        {"node": "tests/ut/test_a.py", "kind": "AssertionError",
+         "signature": "Could not import module \"probe\""}]}))
+    monkeypatch.setattr(ut_check, "_MAIN_UT_ENV_BASELINE_FILE", env_file)
+    result = check_ut(repo, vllm_path=vllm, vllm_release_path=release,
+                      release_tag="v0.34.0")
+    assert result["violations"] == []
+    assert "baseline-matched" in result["detail"]
