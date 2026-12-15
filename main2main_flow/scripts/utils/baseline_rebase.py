@@ -22,8 +22,11 @@ already-covered range: the run resets to upstream main and starts from there
 (``mode=main_ahead``).  The ancestry test runs in the **vLLM** checkout -- the
 pins are vLLM commit SHAs and are not objects of the vllm-ascend repository --
 and an inconclusive comparison (missing commit, empty pin) falls back to the
-replay with the reason recorded.  ``MAIN2MAIN_BASELINE_MAIN_AHEAD=0`` restores
-the replay unconditionally.
+replay with the reason recorded.  This pin comparison takes precedence over
+the "baseline already based on upstream" noop shortcut: identical pins always
+start from upstream main, even when the baseline was already rebased onto main
+(run #348).  ``MAIN2MAIN_BASELINE_MAIN_AHEAD=0`` restores the replay
+unconditionally.
 
 This module deliberately does not import ``opencode_adapter`` at module
 level: the adapter import exits the process when the ``opencode`` binary is
@@ -79,7 +82,9 @@ class RebaseResult:
     an environment/guard failure the caller must surface loudly.
 
     ``mode`` is one of: ``skipped`` (no SHA handed over), ``noop`` (baseline
-    already based on upstream), ``clean`` (replayed without conflicts),
+    already based on upstream; only reached when main's pin is behind the
+    baseline's or the pin comparison is unavailable — identical pins are
+    decided as ``main_ahead`` first), ``clean`` (replayed without conflicts),
     ``adapter`` (conflicts resolved by the adapter), ``main_ahead`` /
     ``fully_upstreamed`` (fresh mode, not an error), ``exhausted`` /
     ``guard_failed`` / ``adapter_unavailable`` / ``timeout`` (resolution
@@ -468,15 +473,15 @@ def rebase_baseline(
     result.baseline_pin, result.baseline_tag = _read_pin(repo)
     main_pin, _ = _read_pin(repo, upstream)
 
-    if head == upstream or _is_ancestor(repo, upstream, head):
-        result.mode = "noop"
-        ts_print("[baseline-rebase] baseline is already based on "
-                 f"{upstream[:12]} — nothing to replay")
-        return finish()
-
     # Upstream main already pins a vLLM commit at or ahead of the baseline's:
     # the incremental state adds nothing and replaying it re-opens a range main
     # already covers.  Start from main instead (user decision 2026-12-11).
+    # This comparison MUST run before the ancestry noop check: identical pins
+    # always start from upstream main, even when the baseline already sits on
+    # main (run #348: the PR watcher had rebased the baseline onto current
+    # main, so the noop shortcut masked main_ahead and the run inherited the
+    # stacked duplicate adaptation layer instead of starting from main --
+    # user decision 2026-12-15).
     if vllm_path and _env_flag("MAIN2MAIN_BASELINE_MAIN_AHEAD", "1"):
         status, why = _pins_at_or_ahead(
             Path(vllm_path), result.baseline_pin, main_pin)
@@ -503,6 +508,15 @@ def rebase_baseline(
             result.detail = ("main/baseline pin comparison inconclusive "
                              f"({why}) — replaying the baseline")
         ts_print("[baseline-rebase] " + result.detail)
+
+    # Only reachable when the pin comparison did not already decide: main's
+    # pin is behind the baseline's (pending-PR state) or the comparison is
+    # unavailable/inconclusive.
+    if head == upstream or _is_ancestor(repo, upstream, head):
+        result.mode = "noop"
+        ts_print("[baseline-rebase] baseline is already based on "
+                 f"{upstream[:12]} — nothing to replay")
+        return finish()
 
     # NOTE: there is deliberately no ``baseline_ahead`` branch here.  A
     # baseline pin NEWER than upstream main's is the normal daily state

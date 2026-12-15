@@ -380,6 +380,13 @@ class outcome:
   runs in the **vLLM** checkout — the pins are vLLM SHAs and are not objects of
   the vllm-ascend repository — and an inconclusive comparison (pin commit
   missing, pin file empty) falls back to the replay with the reason recorded.
+  This pin comparison runs **before** the "baseline already based on upstream"
+  `noop` shortcut (run #348: the PR watcher had rebased the baseline onto
+  current main, so `noop` short-circuited `main_ahead` and the run inherited
+  the stacked duplicate adaptation layer; identical pins must always start
+  from upstream main — user decision 2026-12-15).  `noop` is now only reached
+  when main's pin is behind the baseline's (pending-PR state) or the
+  comparison is unavailable.
   `MAIN2MAIN_BASELINE_MAIN_AHEAD=0` restores the replay;
 - conflict → `adapter-rebase` role (`agents/rebase/SKILL.md`), up to
   `MAIN2MAIN_BASELINE_REBASE_ROUNDS` rounds, each with the conflict patch,
@@ -466,7 +473,7 @@ upstream CI stays the only test executor — the watcher runs no tests itself.
 | `MAIN2MAIN_BASELINE_REBASE_ROUNDS` | Conflict-resolution rounds for the baseline rebase (default: `3`, fresh session each). |
 | `MAIN2MAIN_BASELINE_STRICT` | `1` fails the run when the baseline rebase cannot be resolved (default in CI); `0` resets the branch to upstream and continues in fresh mode with a warning. |
 | `MAIN2MAIN_BASELINE_REBASE_MAX_MIN` | Wall-clock budget for the baseline rebase adapter rounds in minutes (default: `45`). |
-| `MAIN2MAIN_BASELINE_MAIN_AHEAD` | `0` restores replaying the baseline when upstream main's vLLM pin is at or ahead of the baseline's (default: `1` — the branch is reset to upstream main and the run starts from main's pin, `mode=main_ahead`; identical pins count as ahead). The comparison runs in the vLLM checkout; an inconclusive one falls back to the replay. |
+| `MAIN2MAIN_BASELINE_MAIN_AHEAD` | `0` restores replaying the baseline when upstream main's vLLM pin is at or ahead of the baseline's (default: `1` — the branch is reset to upstream main and the run starts from main's pin, `mode=main_ahead`; identical pins count as ahead, and this comparison runs BEFORE the ancestry `noop` check so it also fires when the baseline already sits on main — run #348). The comparison runs in the vLLM checkout; an inconclusive one falls back to the replay. |
 | `MAIN2MAIN_RELEASE_UT_BASELINE` | `0` disables the `release_ut_baseline.json` allowlist — release-lane UT failures then block (default: `1`). |
 | `MAIN2MAIN_UT_RELEASE_INHERIT_MAIN` | `0` stops the release lane from exempting nodes this run's main-lane snapshot (`base_ut_failures.json`) already fails (default: `1` — exempted only while both lanes report the same exception kind, so a release-only contract break still blocks; run 48709591650 lost its PR on 152 release-lane copies of main's own baseline). |
 | `MAIN2MAIN_UT_LOG_GUARD` | `0` disables the `ut_namespace` plugin's `FileHandler` log-dir guard (default: `1` — a handler whose `delay=True` file lives in a test's deleted temp dir gets its directory re-created at open time instead of raising `FileNotFoundError` into an unrelated test). |

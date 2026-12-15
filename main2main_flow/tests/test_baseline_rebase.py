@@ -413,6 +413,55 @@ def test_equal_pins_use_fresh_mode(tmp_path):
     assert result.resolved_pin == pin_b
 
 
+def test_equal_pins_based_on_main_use_fresh_mode(tmp_path):
+    # Run #348 shape: the PR watcher had rebased the accumulated baseline onto
+    # current main, so the baseline sat ON main with the same pin.  The
+    # ancestry noop check used to short-circuit main_ahead and keep the
+    # stacked adaptation layer; identical pins must always start from main.
+    vllm, pin_a, pin_b, _pin_c = _vllm_history(tmp_path)
+    repo = _make_repo(tmp_path, {"x.py": "VALUE = 1\n"}, pin=pin_a)
+    main_sha = _advance(repo, {"other.py": "OTHER = 2\n",
+                               PIN: pin_b + "\n"}, "main work")
+    _git(repo, "checkout", "-B", "baseline", main_sha)
+    baseline_sha = _advance(repo, {"x.py": "VALUE = 9\n"},
+                            "baseline adaptation on top of main")
+    assert baseline_sha != main_sha
+
+    def boom(_inputs):
+        raise AssertionError("adapter must not run when starting from main")
+
+    result = _run(repo, main_sha, tmp_path, vllm_path=vllm, adapter_call=boom)
+
+    assert result.ok, result.detail
+    assert result.mode == "main_ahead"
+    assert result.use_fresh
+    assert _git(repo, "rev-parse", "HEAD") == main_sha
+    assert result.resolved_pin == pin_b
+    assert _git(repo, "show", "HEAD:x.py").strip() == "VALUE = 1"
+
+
+def test_pin_behind_on_top_of_main_stays_noop(tmp_path):
+    # The pending-PR norm: the baseline pin leads main's and the baseline
+    # already sits on current main.  No replay is needed — keep the baseline,
+    # its pin and its adaptation commit untouched.
+    vllm, pin_a, pin_b, _pin_c = _vllm_history(tmp_path)
+    repo = _make_repo(tmp_path, {"x.py": "VALUE = 1\n"}, pin=pin_a)
+    main_sha = _advance(repo, {"other.py": "OTHER = 2\n"}, "main work")
+    _git(repo, "checkout", "-B", "baseline", main_sha)
+    baseline_sha = _advance(repo, {"x.py": "VALUE = 9\n",
+                                   PIN: pin_b + "\n"},
+                            "baseline adaptation on top of main")
+
+    result = _run(repo, main_sha, tmp_path, vllm_path=vllm)
+
+    assert result.ok, result.detail
+    assert result.mode == "noop"
+    assert not result.use_fresh
+    assert _git(repo, "rev-parse", "HEAD") == baseline_sha
+    assert result.resolved_pin == pin_b
+    assert "behind the baseline pin" in result.detail
+
+
 def test_upstream_pin_behind_keeps_the_baseline_pin(tmp_path):
     vllm, pin_a, pin_b, pin_c = _vllm_history(tmp_path)
     repo, main_sha = _pin_sides(tmp_path, pin_a, pin_c, pin_b)
