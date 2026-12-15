@@ -157,6 +157,26 @@ def _pre_ci_statics_enabled() -> bool:
         "0", "false", "no", "off")
 
 
+def _full_cert_fix_rounds() -> int:
+    """Reserved fix rounds for a FAILED full certification pass (default 1).
+
+    The shared 5-round budget is consumed by REDUCED re-runs whose targets
+    come from the previous round's failing checks.  On 2026-12-14 the
+    reduced rounds converged 436→1 node and then the full certification
+    pass reported 162 failures the reduced rounds had never seen — with
+    ``fix_rounds_left == 0`` there was nothing left to fix them and the run
+    skipped the PR.  This reserve may only be spent on a fix that follows a
+    full-certification failure, never on a reduced re-run; it is exhausted
+    before the gate gives up.  ``MAIN2MAIN_GATE_FULL_CERT_FIX_ROUNDS=0``
+    restores the single-budget behaviour.
+    """
+    raw = os.getenv("MAIN2MAIN_GATE_FULL_CERT_FIX_ROUNDS", "1").strip()
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        return 1
+
+
 # Paths whose content cannot change what an e2e run exercises.  A gate fix
 # that touches ONLY these cannot invalidate a green e2e verdict, so re-running
 # the 32-case wide set for it burns 20-40 min of NPU for nothing (run
@@ -2038,7 +2058,12 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
           static re-run after the last fix VERIFIES it (a fix that never
           gets re-checked is indistinguishable from failure — run
           31691299310's attempt-3 fix was correct and PR CI passed, but the
-          gate had already exhausted).
+          gate had already exhausted).  One extra round is RESERVED for a
+          failure of the FULL certification pass that follows a green
+          reduced round (``_full_cert_fix_rounds``) — the reduced rounds
+          can exhaust the shared budget exactly when that pass surfaces
+          failures they never targeted (2026-12-14: 436→1 reduced, 162 on
+          the full pass, zero rounds left).
         - 4 gate-e2e entries.  The gate's main e2e IS the extended
           coverage set now (2026-09-15 merge, _run_gate_e2e): 32 cases
           whose failures are triaged — one delta re-run absorbs flakes;
@@ -2078,6 +2103,12 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
         static_passed_sha: str | None = None
         fixes_applied = False
         fix_rounds_left = 5
+        # One reserved round for a failed FULL certification pass (the
+        # reduced rounds may spend the shared 5; see _full_cert_fix_rounds).
+        full_cert_fix_rounds_left = _full_cert_fix_rounds()
+        # Sequential label for gate fix attempts (the reserved round makes
+        # "6 - fix_rounds_left" ambiguous once the shared budget is spent).
+        gate_fix_attempts = 0
         # Reduced static re-runs: after a failed gate round, the next round
         # only re-runs the checks that failed (and, for UT, only the failed
         # node IDs).  A green reduced round is NOT certification — it is
@@ -2169,9 +2200,22 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
                 )
                 if not passed:
                     error_logs = new_error_logs
-                    if fix_rounds_left == 0:
+                    # Was the failed run the FULL certification pass (scope
+                    # None) or a reduced re-run?  The reserved round only
+                    # pays for a full-pass failure (see _full_cert_fix_rounds).
+                    was_full_cert = gate_scope is None
+                    if fix_rounds_left == 0 and full_cert_fix_rounds_left == 0:
                         # Verification run for the last fix — no further
                         # fix round.
+                        break
+                    if fix_rounds_left == 0 and not was_full_cert:
+                        # The reduced subset already spent the shared budget;
+                        # the reserved round belongs to the full certification
+                        # that must follow it, never to a reduced re-run.
+                        ts_print("[final_quality_gate] reduced subset still "
+                                 "failing after the shared fix budget — the "
+                                 "reserved round is kept for the full "
+                                 "certification pass")
                         break
                     next_scope = failed_scope_from(
                         gate_dir / "quality_gate.json")
@@ -2186,17 +2230,19 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
                                  "unreadable gate report) — not entering "
                                  "adapter-fix rounds")
                         break
-                    attempt_no = 6 - fix_rounds_left
+                    gate_fix_attempts += 1
+                    budget_note = ("reserved full-certification round — "
+                                   if fix_rounds_left == 0 else "")
                     ts_print(f"\n[final_quality_gate] fix attempt "
-                             f"{attempt_no}/5: FAILED -> adapter-fix "
-                             f"(next round re-runs: "
+                             f"{gate_fix_attempts} ({budget_note}FAILED) -> "
+                             f"adapter-fix (next round re-runs: "
                              f"{', '.join(next_scope.get('checks', []))}"
                              + (f", {len(next_scope.get('ut_nodes') or [])} "
                                 f"UT node(s)" if next_scope.get("ut_nodes")
                                 else "") + ")")
                     role = "adapter-fix"
                     ts_print(f"[final_quality_gate] opencode attempt "
-                             f"{attempt_no}, role={role}")
+                             f"{gate_fix_attempts}, role={role}")
                     pre_fix_sha = self._working_tree_diff_sha(ascend_path)
                     adapt = self._gate_adapter_fix(role, error_logs, gate_dir)
                     # Only a fatal whose tree did not move is "never ran"; an
@@ -2208,7 +2254,15 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
                         self._record_gate_adapter_unavailable(
                             gate_dir, adapt.fatal_reason)
                         break
-                    fix_rounds_left -= 1
+                    if fix_rounds_left > 0:
+                        fix_rounds_left -= 1
+                    else:
+                        # The shared budget is spent; was_full_cert is
+                        # guaranteed by the guard above.
+                        full_cert_fix_rounds_left -= 1
+                        ts_print(f"[final_quality_gate] spent the reserved "
+                                 f"full-certification fix round "
+                                 f"({full_cert_fix_rounds_left} left)")
                     gate_scope = next_scope
                     fixes_applied = True
                     continue
