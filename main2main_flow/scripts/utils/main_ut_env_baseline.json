@@ -1,0 +1,17 @@
+{
+  "excluded": [
+    {
+      "node": "tests/ut/examples/disaggregated_prefill_v1/test_load_balance_proxy_server.py",
+      "kind": "AssertionError",
+      "signature": "Could not import module \"probe\"",
+      "why": "The spawned uvicorn cannot import the `probe` ASGI helper on the shared PYTHONPATH, so the worker dies and the restart test's `assert proc.poll() is None` fails (the run 48621545587 spawn-path shape). Environment/spawn-path, not the adaptation. The old `tests/ut/proxy/` path in release_ut_baseline.json is stale since the file moved to examples/disaggregated_prefill_v1/."
+    },
+    {
+      "node": "tests/ut/models/test_engram_shared_rdma.py",
+      "kind": "TypeError",
+      "signature": "'MagicMock' and 'int'",
+      "why": "With no NPU visible, `torch.npu.device_count()` is a MagicMock and the test's `device_count() > 1` raises TypeError. Environment-shaped; the same four dtype cases are exempted on the release lane by release_ut_baseline.json."
+    }
+  ],
+  "note": "Cross-run MAIN-lane baseline for ENVIRONMENT-shaped UT failures that the per-run snapshot (base_ut_failures.json) can miss when they do not reproduce at kickoff. Each entry exempts a node (or whole file) only while the failure KIND and the SIGNATURE fragment both match the actual failure line, so a real regression that breaks the same node with a different message still blocks. Update this file when a new environment shape is confirmed; MAIN2MAIN_UT_ENV_BASELINE=0 disables it."
+}

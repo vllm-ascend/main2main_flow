@@ -269,3 +269,84 @@ def test_gate_statics_harness_error_does_not_mask_others(monkeypatch, tmp_path):
     # The other three still ran and reported green.
     greens = [c["name"] for c in data["checks"] if c["passed"]]
     assert greens == ["format", "mypy-tests-imports", "vllm-imports", "ut"]
+
+
+# ---- reserved full-certification fix round (2026-12-15) --------------------
+# The shared 5-round budget can be spent by REDUCED re-runs exactly when the
+# FULL certification pass that follows them surfaces failures they never
+# targeted (2026-12-14: reduced 436→1, full pass 162, zero rounds left).
+# One round is reserved for a full-cert failure; it is never spent on a
+# reduced re-run.
+
+def _fullcert_harness(monkeypatch, tmp_path, full_red: bool,
+                      reduced_green: bool) -> tuple:
+    """Drive _final_quality_gate with a configurable fake gate.
+
+    ``full_red``: full certification passes are always red; ``reduced_green``:
+    reduced re-runs (scope set) are green.  Runtime edits on every fix, so the
+    gate e2e re-arms each round.
+    """
+    repo = _init_repo(tmp_path)
+    f = _flow(repo, tmp_path, monkeypatch)
+    calls = {"statics": 0, "fix": 0}
+
+    def fake_gate(**kwargs):
+        calls["statics"] += 1
+        if kwargs.get("scope") is None:      # full certification pass
+            return (not full_red), []
+        return reduced_green, []             # reduced re-run
+
+    def fake_fix(role, error_logs, gate_dir):
+        calls["fix"] += 1
+        (repo / "vllm_ascend" / "a.py").write_text(
+            f"y = {calls['fix']}\n")
+        return types.SimpleNamespace(fatal_reason="")
+
+    def fake_e2e(gate_dir):
+        return {"status": "passed"}
+
+    monkeypatch.setattr(flow_mod, "run_final_quality_gate", fake_gate)
+    monkeypatch.setattr(flow_mod, "failed_scope_from",
+                        lambda _p: {"checks": ["ut"]})
+    monkeypatch.setattr(flow_mod, "submit_gate_lesson",
+                        lambda *a, **k: None)
+    monkeypatch.setattr(f, "_gate_maintainability_review",
+                        lambda _d: ([], None))
+    monkeypatch.setattr(f, "_gate_adapter_fix", fake_fix)
+    monkeypatch.setattr(f, "_run_gate_e2e", fake_e2e)
+    monkeypatch.setattr(f, "_run_release_smoke",
+                        lambda _d: {"skipped": True})
+    return f, calls
+
+
+def test_full_cert_failure_gets_reserved_round(monkeypatch, tmp_path,
+                                               capsys):
+    f, calls = _fullcert_harness(monkeypatch, tmp_path,
+                                 full_red=True, reduced_green=True)
+    assert f._final_quality_gate() is False
+    # 5 shared rounds + 1 reserved full-certification round.
+    assert calls["fix"] == 6
+    out = capsys.readouterr().out
+    assert "spent the reserved full-certification fix round" in out
+    assert "fix attempt 6" in out
+
+
+def test_reserved_round_not_spent_on_reduced_set(monkeypatch, tmp_path,
+                                                 capsys):
+    # Reduced re-runs stay red forever: the shared budget dies and the
+    # reserved round must NOT be burned on a reduced subset.
+    f, calls = _fullcert_harness(monkeypatch, tmp_path,
+                                 full_red=True, reduced_green=False)
+    assert f._final_quality_gate() is False
+    assert calls["fix"] == 5
+    out = capsys.readouterr().out
+    assert "reserved round is kept for the full certification" in out
+
+
+def test_reserve_off_restores_single_budget(monkeypatch, tmp_path):
+    monkeypatch.setenv("MAIN2MAIN_GATE_FULL_CERT_FIX_ROUNDS", "0")
+    f, calls = _fullcert_harness(monkeypatch, tmp_path,
+                                 full_red=True, reduced_green=True)
+    assert f._final_quality_gate() is False
+    assert calls["fix"] == 5
+
