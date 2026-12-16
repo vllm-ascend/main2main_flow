@@ -674,6 +674,29 @@ def test_run_to_log_active_output_not_killed(tmp_path: Path, monkeypatch):
 # exactly [4c,2c,1c,1c] (8 raw cards) overflowed the 8-die pool on the
 # trailing alignment bump -> IndexError killed the whole flow.
 
+def test_collect_only_check_raises_instead_of_sys_exit(monkeypatch, tmp_path):
+    """In-process callers (flow.py) must get an exception, not SystemExit."""
+    import subprocess
+    from main2main_flow.scripts.utils.run_tests import RunTestsError
+
+    monkeypatch.setattr(
+        rt.subprocess, "run",
+        lambda *a, **k: subprocess.CompletedProcess(
+            a[0], 4, "", "ERROR collecting tests/foo.py"))
+    with pytest.raises(RunTestsError):
+        rt._collect_only_check(tmp_path, ["tests/foo.py"], {})
+
+
+def test_schedule_rounds_serializes_same_file_node_entries():
+    shared = "tests/e2e/pull_request/one_card/test_shared.py"
+    tests = [f"{shared}::test_a", f"{shared}::test_b",
+             "tests/e2e/pull_request/one_card/test_other.py"]
+    rounds = _schedule_rounds(tests, 16)
+    for rnd in rounds:
+        keys = [t.split("::")[0] for t in rnd]
+        assert len(keys) == len(set(keys))
+
+
 def test_schedule_rounds_pair_aligned_charges_even_costs():
     tests = _make_tests(4, 2, 1, 1)
     rounds = _schedule_rounds(tests, 8, pair_aligned=True)

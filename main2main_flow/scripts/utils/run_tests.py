@@ -54,6 +54,22 @@ from pathlib import Path
 
 from main2main_flow.scripts.utils.utils import ts_print
 
+
+class RunTestsError(RuntimeError):
+    """A test-run preflight/execution failure, raised for in-process callers.
+
+    ``run_tests()`` is called both from the CLI and directly inside ``flow.py``.
+    A ``sys.exit`` there raises ``SystemExit`` (a BaseException), which escapes
+    the gate's ``except Exception`` handler and kills the whole flow without
+    writing ``final_status.json`` (run 49610608086).  The library paths raise
+    this exception instead; only ``main()`` converts it to an exit code.
+    """
+
+    def __init__(self, message: str, code: int = 1) -> None:
+        super().__init__(message)
+        self.code = code
+
+
 # precision_pass: numeric-precision assertion failures (vllm output vs a
 # reference differs slightly under float16, e.g. torch.allclose on the
 # 310p classification head).  Treating them as pass was a user decision
@@ -205,6 +221,18 @@ def _detect_device_overriders(test_files: list[str],
     return overriders
 
 
+def _test_file_key(test: str) -> str:
+    """Parent test file for a suite or node-id entry.
+
+    Reduced fix rounds re-run failing node IDs (``file.py::test_x``) as
+    separate suite entries.  Sibling cases of the same file often share
+    hardcoded ports/markers (e.g. test_pause_resume's 8770, the PD tests'
+    kv_port 30000), so entries with the same file key must never run
+    concurrently (run 49610608086 step-2).
+    """
+    return test.split("::", 1)[0]
+
+
 def _schedule_rounds(tests: list[str], total_cards: int,
                      estimated_times: dict[str, int] | None = None,
                      device_overriders: set[str] | None = None,
@@ -224,8 +252,10 @@ def _schedule_rounds(tests: list[str], total_cards: int,
                                                 -_lookup_time(t, times), t))
     rounds: list[list[str]] = []
     usage: list[int] = []
+    round_files: list[set[str]] = []
     for t in ordered:
         need = _test_cards(t)
+        file_key = _test_file_key(t)
         # Dual-die pair alignment: a test starting on an odd die would split
         # a card's pair, so after an odd-need test the next one jumps to the
         # next pair — an odd-need test effectively consumes one extra slot
@@ -241,15 +271,18 @@ def _schedule_rounds(tests: list[str], total_cards: int,
             # matches its hardcoded range; other tests fill the cards after.
             rounds.append([t])
             usage.append(cost)
+            round_files.append({file_key})
             continue
         for i in range(len(rounds)):
-            if usage[i] + cost <= total_cards:
+            if usage[i] + cost <= total_cards and file_key not in round_files[i]:
                 rounds[i].append(t)
                 usage[i] += cost
+                round_files[i].add(file_key)
                 break
         else:
             rounds.append([t])
             usage.append(cost)
+            round_files.append({file_key})
     return rounds
 
 
@@ -465,11 +498,17 @@ def _execute_rolling(
     with concurrent.futures.ThreadPoolExecutor(
             max_workers=max(1, capacity)) as executor:
         running: dict[concurrent.futures.Future, tuple[str, list[int]]] = {}
+        # Same-file node entries share hardcoded ports (reduced fix rounds
+        # split siblings into separate suites); serialize them.
+        running_files: dict[str, int] = {}
         while pending or running:
             # Launch every pending suite that fits, best-priority first;
             # one allocation changes the free set, so rescan from the top.
             while True:
                 for test in list(pending):
+                    file_key = _test_file_key(test)
+                    if running_files.get(file_key, 0) > 0:
+                        continue
                     devices = allocator.allocate(test)
                     if devices is None:
                         continue
@@ -477,6 +516,7 @@ def _execute_rolling(
                     launch_no += 1
                     fut = executor.submit(launch, test, devices)
                     running[fut] = (test, devices)
+                    running_files[file_key] = running_files.get(file_key, 0) + 1
                     launches.append({
                         "launch": launch_no, "test": test,
                         "devices": list(devices),
@@ -499,6 +539,12 @@ def _execute_rolling(
             for fut in done:
                 test, devices = running.pop(fut)
                 allocator.release(devices)
+                file_key = _test_file_key(test)
+                remaining = running_files.get(file_key, 0) - 1
+                if remaining > 0:
+                    running_files[file_key] = remaining
+                else:
+                    running_files.pop(file_key, None)
                 results.append(fut.result())
                 _print_suite_result(results[-1])
     return results, launches, peak_cards
@@ -512,8 +558,10 @@ def _resolve_remote(remote: str) -> tuple[str, str]:
     host = remote if "@" in remote else os.getenv("MAIN2MAIN_REMOTE_HOST", "")
     container = os.getenv("MAIN2MAIN_REMOTE_CONTAINER", "")
     if not host or not container:
-        ts_print("Error: --remote used but MAIN2MAIN_REMOTE_HOST / _CONTAINER not set", file=sys.stderr)
-        sys.exit(1)
+        msg = ("Error: --remote used but MAIN2MAIN_REMOTE_HOST / "
+               "_CONTAINER not set")
+        ts_print(msg, file=sys.stderr)
+        raise RunTestsError(msg)
     ts_print(f"  Remote target: {host}  container: {container}")
     return host, container
 
@@ -703,7 +751,7 @@ def _run_checked(cmd: list[str], cwd: Path, label: str) -> None:
     rc = proc.wait()
     if rc != 0:
         ts_print(f"  {label} FAILED (exit {rc})", file=sys.stderr, flush=True)
-        sys.exit(rc)
+        raise RunTestsError(f"  {label} FAILED (exit {rc})", code=rc)
     ts_print(f"  {label} OK", flush=True)
 
 
@@ -824,7 +872,7 @@ def _verify_import_health(ascend_path: Path, vllm_path: Path) -> None:
     _record_pin_blacklist(cur_pins)
     ts_print(f"[probe] recorded unusable pins for this run: {cur_pins}",
              file=sys.stderr)
-    sys.exit(1)
+    raise RunTestsError("vllm import health probe failed")
 
 
 def setup_env(vllm_path: Path, vllm_commit: str, ascend_path: Path,
@@ -848,8 +896,9 @@ def setup_env(vllm_path: Path, vllm_commit: str, ascend_path: Path,
         _run_checked(["git", "checkout", ascend_commit], ascend_path, f"checkout {ascend_commit[:8]}")
         if patch_path:
             if not patch_path.exists():
-                ts_print(f"Error: patch not found: {patch_path}", file=sys.stderr)
-                sys.exit(1)
+                msg = f"Error: patch not found: {patch_path}"
+                ts_print(msg, file=sys.stderr)
+                raise RunTestsError(msg)
             _run_checked(["git", "apply", str(patch_path)], ascend_path, f"git apply {patch_path.name}")
         ts_print("=== Install vllm-ascend ===")
         _pip_install(ascend_path, requirements="requirements-dev.txt", verbose=True, skip_editable=True)
@@ -968,7 +1017,8 @@ def _collect_only_check(ascend_path: Path, test_files: list[str],
              file=sys.stderr)
     for line in tail:
         ts_print(f"  {line}", file=sys.stderr)
-    sys.exit(1)
+    raise RunTestsError(
+        "pytest --collect-only failed (import/collection error)", code=proc.returncode)
 
 
 def _run_to_log(command: list[str], cwd: Path, log_path: Path,
@@ -1694,9 +1744,9 @@ def run_tests(
     scheduler = (os.getenv("MAIN2MAIN_TEST_SCHEDULER", "").strip().lower()
                  or scheduler).lower()
     if scheduler not in {"rolling", "rounds"}:
-        ts_print(f"Error: scheduler '{scheduler}' is not one of "
-                 "rolling|rounds", file=sys.stderr)
-        sys.exit(1)
+        msg = f"Error: scheduler '{scheduler}' is not one of rolling|rounds"
+        ts_print(msg, file=sys.stderr)
+        raise RunTestsError(msg)
 
     # ---- step 1: resolve tests ----
     # Diff-driven selection is retired (see TestSelectionError): the fixed
@@ -1737,8 +1787,9 @@ def run_tests(
     label = "on remote" if remote_host else "local"
     ts_print(f"  Auto-detected {total_cards} NPU(s) {label} (Phy-IDs: {phy_ids})")
     if total_cards <= 0:
-        ts_print("Error: could not detect any NPU cards", file=sys.stderr)
-        sys.exit(1)
+        msg = "Error: could not detect any NPU cards"
+        ts_print(msg, file=sys.stderr)
+        raise RunTestsError(msg)
     all_phy_ids = [int(x) for x in phy_ids.split(",")]
     # In-process callers (flow.py) never pass the CLI flag; the workflow
     # env var is the only way to enable it there (a3 dual-die runners).
@@ -1757,10 +1808,11 @@ def run_tests(
                      f"(partner die busy/absent); usable pool {usable_pool}",
                      flush=True)
         if not usable_pool:
-            ts_print("Error: no complete dual-die pair among visible devices "
-                     f"{all_phy_ids} — occupancy left only lone dies; the "
-                     "runner admin must clean the host", file=sys.stderr)
-            sys.exit(1)
+            msg = ("Error: no complete dual-die pair among visible devices "
+                   f"{all_phy_ids} — occupancy left only lone dies; the "
+                   "runner admin must clean the host")
+            ts_print(msg, file=sys.stderr)
+            raise RunTestsError(msg)
     capacity = len(usable_pool)
     if capacity != total_cards:
         ts_print(f"  Usable {capacity}/{total_cards} cards after occupancy "
@@ -1780,7 +1832,9 @@ def run_tests(
                      stdin=f, capture_output=True, text=False, check=True)
             ts_print("  Patch synced to container successfully")
         else:
-            sys.exit(f"Error: patch to sync not found locally: {patch_path}")
+            msg = f"Error: patch to sync not found locally: {patch_path}"
+            ts_print(msg, file=sys.stderr)
+            raise RunTestsError(msg)
 
     # ---- step 4: setup repos ----
     if remote_host:
@@ -1826,9 +1880,10 @@ def run_tests(
     for s in device_skipped:
         ts_print(f"  [skip] {s['test']}: {s['reason']}", flush=True)
     if not test_files:
-        ts_print("Error: no test can run on the usable device pool "
-                 f"(capacity {capacity})", file=sys.stderr)
-        sys.exit(1)
+        msg = ("Error: no test can run on the usable device pool "
+               f"(capacity {capacity})")
+        ts_print(msg, file=sys.stderr)
+        raise RunTestsError(msg)
 
     use_rolling = scheduler == "rolling" and not sequential
     if use_rolling:
@@ -2149,21 +2204,24 @@ def main() -> None:
             else:
                 test_cases.append(token)
 
-    result = run_tests(
-        vllm_path=args.vllm_path, vllm_commit=args.vllm_commit,
-        ascend_path=args.ascend_path, ascend_commit=args.ascend_commit,
-        patch_path=args.patch, step_id=args.step_id,
-        select_by_files=args.select_by_files,
-        test_cases=test_cases, card_overrides=card_overrides,
-        remote=args.remote, log_dir=args.log_dir,
-        remote_vllm_path=args.remote_vllm_path,
-        remote_ascend_path=args.remote_ascend_path,
-        round_number=args.round, dry_run=args.dry_run,
-        sequential=args.sequential, mock=args.mock, mock_scale=args.mock_scale,
-        skip_setup=args.skip_setup,
-        pair_aligned_devices=args.pair_aligned_devices,
-        scheduler=args.scheduler,
-    )
+    try:
+        result = run_tests(
+            vllm_path=args.vllm_path, vllm_commit=args.vllm_commit,
+            ascend_path=args.ascend_path, ascend_commit=args.ascend_commit,
+            patch_path=args.patch, step_id=args.step_id,
+            select_by_files=args.select_by_files,
+            test_cases=test_cases, card_overrides=card_overrides,
+            remote=args.remote, log_dir=args.log_dir,
+            remote_vllm_path=args.remote_vllm_path,
+            remote_ascend_path=args.remote_ascend_path,
+            round_number=args.round, dry_run=args.dry_run,
+            sequential=args.sequential, mock=args.mock, mock_scale=args.mock_scale,
+            skip_setup=args.skip_setup,
+            pair_aligned_devices=args.pair_aligned_devices,
+            scheduler=args.scheduler,
+        )
+    except RunTestsError as exc:
+        sys.exit(exc.code)
     sys.exit(0 if result.get("can_commit", False) else 1)
 
 

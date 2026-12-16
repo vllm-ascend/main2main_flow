@@ -6,6 +6,7 @@ and re-analyzes, second occurrence fails the step immediately.
 """
 from __future__ import annotations
 
+import json
 import subprocess
 from pathlib import Path
 
@@ -145,3 +146,46 @@ def test_zero_diff_sha_empty_on_git_failure(tmp_path):
     # Not a git repository (and nothing above it is either) — helper must
     # degrade to "" so the zero-diff check never acts on unknown state.
     assert f._working_tree_diff_sha(str(tmp_path)) == ""
+
+
+def test_crash_fallback_writes_final_status(monkeypatch, tmp_path):
+    """An unhandled crash after the gate must still leave final_status.json."""
+    monkeypatch.setattr(flow_mod, "WORKSPACE_DIR", tmp_path / "ws")
+    f = flow_mod.Main2MainFlow()
+    f.state.steps = [{"id": "step-1", "start_commit": "a" * 8,
+                      "end_commit": "b" * 8}]
+    f.state.total_steps = 5
+    f.state.current_step = 1
+    f.state.last_verified_commit = "c" * 40
+    f.state.base_commit = "d" * 40
+    f.state.target_commit = "e" * 40
+    f.state.final_status = flow_mod.UpgradePartial
+    f._ensure_final_status_on_crash("SystemExit: 1")
+    status = json.loads(
+        (tmp_path / "ws" / "final_status.json").read_text(encoding="utf-8"))
+    assert status["status"] == "partial"
+    assert status["steps_completed"] == 1
+    assert status["steps_total"] == 5
+    assert status["reached_commit"] == "c" * 40
+    assert "SystemExit" in status["error"]
+    assert (tmp_path / "ws" / "final_summary.md").exists()
+
+
+def test_run_e2e_cases_converts_preflight_error(monkeypatch, tmp_path):
+    """A run_tests preflight failure becomes a harness_error result dict."""
+    from main2main_flow.scripts.utils.run_tests import RunTestsError
+    monkeypatch.setattr(flow_mod, "WORKSPACE_DIR", tmp_path / "ws")
+    f = flow_mod.Main2MainFlow()
+    f.state.vllm_path = str(tmp_path / "vllm")
+    f.state.vllm_ascend_path = str(tmp_path / "ascend")
+    f.state.cur_vllm_commit = "a" * 40
+    f.state.cur_ascend_commit = "b" * 40
+    f.state.cur_patch_path = ""
+    f.state.retry_count = 1
+    monkeypatch.setattr(flow_mod, "run_tests",
+                        lambda **kw: (_ for _ in ()).throw(
+                            RunTestsError("import probe failed")))
+    result = f._run_e2e_cases("step-1", ["tests/e2e/a.py"])
+    assert result["can_commit"] is False
+    assert result["ci_result"] == "harness_error"
+    assert "import probe failed" in result["error"]

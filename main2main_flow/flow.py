@@ -38,6 +38,7 @@ from main2main_flow.scripts.utils.run_summary import (
     emit_run_summary, record_pre_ci_attempt)
 from main2main_flow.scripts.utils.run_tests import (
     PASS_RESULTS,
+    RunTestsError,
     _DEFAULT_ESTIMATED_SECONDS,
     _load_estimated_times,
     build_test_errors_detail,
@@ -561,11 +562,11 @@ ZERO_PROGRESS_FIX_WARNING = """\
 [fatal-warning] Fix round {round}: the working-tree diff is byte-identical to
 the diff the previous e2e round already tested and failed (sha {sha}).
 
-Re-running identical code can only reproduce the identical result. If you
-believe the failures are environment flakes, you MUST provide per-failure
-evidence quoted from the round logs showing each failure is environmental.
-Otherwise you must change the adapter code so at least one failing test is
-actually fixed.
+Re-running identical code can only reproduce the identical result. You MUST
+change the adapter code so at least one failing test is actually fixed.
+If you believe the failures are environment flakes, you may ALSO record
+per-failure evidence quoted from the round logs, but evidence alone does NOT
+bypass this guard: the flow does not re-run an identical diff.
 
 A second fix attempt with an unchanged diff will fail the step immediately.
 
@@ -1140,6 +1141,7 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
         # because "no PR" is the single most-asked question about a failed run.
         pr_url = ""
         pr_note = ""
+        crash = ""
         try:
             if inputs:
                 for k, v in inputs.items():
@@ -1203,8 +1205,57 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
                 return
             pr_url = self.push_to_github()
             self._monitor_pr_ci(pr_url)
+        except BaseException as exc:
+            # A run_tests preflight failure used to escape as SystemExit and
+            # leave no final_status.json, which the workflow reports as
+            # "steps=0/0, kickoff produced no structured status" (run
+            # 49610608086).  Record why before propagating.
+            crash = f"{type(exc).__name__}: {exc}"
+            raise
         finally:
+            self._ensure_final_status_on_crash(crash)
             emit_run_summary(self.state, pr_url=pr_url, pr_note=pr_note)
+
+    def _ensure_final_status_on_crash(self, crash: str) -> None:
+        """Write a fallback final_status.json when the run died mid-flight."""
+        if not crash or (WORKSPACE_DIR / FINAL_STATUS_FILE).exists():
+            return
+        try:
+            final_status = getattr(self.state, "final_status", "")
+            if final_status == UpgradeCompleted:
+                status = "completed"
+            elif final_status == UpgradePartial or self.state.current_step > 0:
+                status = "partial"
+            else:
+                status = "failed"
+            status_json = {
+                "status": status,
+                "steps_completed": self.state.current_step,
+                "steps_total": self.state.total_steps,
+                "reached_commit": (self.state.last_verified_commit
+                                   or self.state.cur_vllm_commit),
+                "old_commit": self.state.base_commit,
+                "new_commit": (self.state.target_commit
+                               or self.state.cur_vllm_commit),
+                "error": crash,
+            }
+            WORKSPACE_DIR.mkdir(parents=True, exist_ok=True)
+            (WORKSPACE_DIR / FINAL_STATUS_FILE).write_text(
+                json.dumps(status_json, indent=2, ensure_ascii=False) + "\n",
+                encoding="utf-8",
+            )
+            summary_path = WORKSPACE_DIR / FINAL_SUMMARY_FILE
+            if not summary_path.exists():
+                summary_path.write_text(
+                    "main2main run aborted before final summary was generated:\n"
+                    f"{crash}\n",
+                    encoding="utf-8",
+                )
+            ts_print(f"[run] wrote fallback {FINAL_STATUS_FILE} "
+                     f"(status={status}, error={crash})")
+        except Exception as exc:  # noqa: BLE001 — fallback must not mask crash
+            ts_print(f"[run] WARNING could not write fallback "
+                     f"{FINAL_STATUS_FILE}: {exc}")
 
     def _monitor_pr_ci(self, pr_url: str) -> None:
         """Closed-loop watch of the submitted PR's upstream CI.
@@ -2699,6 +2750,13 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
                             # behind every one-card suite and stretch the
                             # makespan (triage runs after all suites
                             # complete anyway).
+                            # The flow already checked out the vllm commit
+                            # (run()); skip_setup avoids a redundant
+                            # git-fetch-tags network call + import probe on
+                            # every gate round.  The tree carries the gate
+                            # fixes as uncommitted changes; patch_path is
+                            # unused because KEEP_BRANCH was set.
+                            skip_setup=True,
                         )
                     finally:
                         self._quarantine_test_artifacts(
@@ -2902,7 +2960,7 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
                      f"{len(result_out['final']['failing'])} suite(s) "
                      f"failing")
             return result_out
-        except Exception as exc:  # noqa: BLE001 — surfaces as a gate failure
+        except (Exception, SystemExit) as exc:  # noqa: BLE001 — surfaces as a gate failure
             ts_print(f"[gate_e2e] error: {exc}")
             ts_print("[gate_e2e] traceback:\n"
                      + traceback.format_exc().rstrip())
@@ -2996,26 +3054,37 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
         os.environ["MAIN2MAIN_KEEP_BRANCH"] = "true"
         before_untracked = self._snapshot_untracked(ascend_path)
         try:
-            result = run_tests(
-                vllm_path=vllm_path,
-                # Match the protective checkout run() just did: the gate
-                # tests the COMMITTED adaptation against the last VERIFIED
-                # vllm commit.  setup_env checks vllm_commit out
-                # unconditionally, so passing cur_vllm_commit here would
-                # silently undo that protection on partial runs (run
-                # 33638863120's failure mode).
-                vllm_commit=self.state.last_verified_commit
-                or self.state.cur_vllm_commit,
-                ascend_path=ascend_path,
-                ascend_commit=self.state.cur_ascend_commit,
-                patch_path=str(patch_path),
-                step_id=step_id,
-                test_cases=_resolve_test_cases(),
-                test_timeouts=_resolve_test_timeouts(),
-                remote=os.getenv("MAIN2MAIN_RUN_TESTS_REMOTE") or None,
-                round_number=0,
-                log_dir=str(WORKSPACE_DIR / STEPS_DIR),
-            )
+            try:
+                result = run_tests(
+                    vllm_path=vllm_path,
+                    # Match the protective checkout run() just did: the gate
+                    # tests the COMMITTED adaptation against the last VERIFIED
+                    # vllm commit.  setup_env checks vllm_commit out
+                    # unconditionally, so passing cur_vllm_commit here would
+                    # silently undo that protection on partial runs (run
+                    # 33638863120's failure mode).
+                    vllm_commit=self.state.last_verified_commit
+                    or self.state.cur_vllm_commit,
+                    ascend_path=ascend_path,
+                    ascend_commit=self.state.cur_ascend_commit,
+                    patch_path=str(patch_path),
+                    step_id=step_id,
+                    test_cases=_resolve_test_cases(),
+                    test_timeouts=_resolve_test_timeouts(),
+                    remote=os.getenv("MAIN2MAIN_RUN_TESTS_REMOTE") or None,
+                    round_number=0,
+                    log_dir=str(WORKSPACE_DIR / STEPS_DIR),
+                )
+            except (RunTestsError, SystemExit) as exc:
+                err = f"{type(exc).__name__}: {exc}"
+                ts_print(f"[final_quality_gate] legacy regression e2e "
+                         f"harness error: {err}", file=sys.stderr)
+                result = {
+                    "can_commit": False,
+                    "ci_result": "harness_error",
+                    "suite_results": {},
+                    "error": err,
+                }
         finally:
             # Also on a crashed run: the artifact that killed it is the very
             # thing that must not enter the diff.
@@ -3224,23 +3293,34 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
             smoke_ascend = self.state.vllm_ascend_path
             before_untracked = self._snapshot_untracked(smoke_ascend)
             try:
-                result = run_tests(
-                    vllm_path=self.state.vllm_path,
-                    # Unused under skip_setup (no checkout happens); recorded
-                    # for the result json only.
-                    vllm_commit=self.state.last_verified_commit
-                    or self.state.cur_vllm_commit,
-                    ascend_path=smoke_ascend,
-                    ascend_commit=self.state.cur_ascend_commit,
-                    patch_path=None,
-                    step_id="final-quality-gate-release-smoke",
-                    test_cases=smoke_cases,
-                    test_timeouts=None,
-                    remote=None,
-                    round_number=0,
-                    log_dir=str(gate_dir),
-                    skip_setup=True,
-                )
+                try:
+                    result = run_tests(
+                        vllm_path=self.state.vllm_path,
+                        # Unused under skip_setup (no checkout happens); recorded
+                        # for the result json only.
+                        vllm_commit=self.state.last_verified_commit
+                        or self.state.cur_vllm_commit,
+                        ascend_path=smoke_ascend,
+                        ascend_commit=self.state.cur_ascend_commit,
+                        patch_path=None,
+                        step_id="final-quality-gate-release-smoke",
+                        test_cases=smoke_cases,
+                        test_timeouts=None,
+                        remote=None,
+                        round_number=0,
+                        log_dir=str(gate_dir),
+                        skip_setup=True,
+                    )
+                except (RunTestsError, SystemExit) as exc:
+                    err = f"{type(exc).__name__}: {exc}"
+                    ts_print(f"[final_quality_gate] release smoke harness "
+                             f"error: {err}", file=sys.stderr)
+                    result = {
+                        "can_commit": False,
+                        "ci_result": "harness_error",
+                        "suite_results": {},
+                        "error": err,
+                    }
             finally:
                 self._quarantine_test_artifacts(
                     smoke_ascend, before_untracked, gate_dir,
@@ -4022,19 +4102,37 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
         ascend_path = self.state.vllm_ascend_path
         before_untracked = self._snapshot_untracked(ascend_path)
         try:
-            result = run_tests(
-                vllm_path=self.state.vllm_path,
-                vllm_commit=self.state.cur_vllm_commit,
-                ascend_path=ascend_path,
-                ascend_commit=self.state.cur_ascend_commit,
-                patch_path=self.state.cur_patch_path or None,
-                step_id=step_id,
-                test_cases=test_cases,
-                test_timeouts=_resolve_test_timeouts(),
-                remote=os.getenv("MAIN2MAIN_RUN_TESTS_REMOTE") or None,
-                round_number=self.state.retry_count,
-                log_dir=str(WORKSPACE_DIR / STEPS_DIR),
-            )
+            try:
+                result = run_tests(
+                    vllm_path=self.state.vllm_path,
+                    vllm_commit=self.state.cur_vllm_commit,
+                    ascend_path=ascend_path,
+                    ascend_commit=self.state.cur_ascend_commit,
+                    patch_path=self.state.cur_patch_path or None,
+                    step_id=step_id,
+                    test_cases=test_cases,
+                    test_timeouts=_resolve_test_timeouts(),
+                    remote=os.getenv("MAIN2MAIN_RUN_TESTS_REMOTE") or None,
+                    round_number=self.state.retry_count,
+                    log_dir=str(WORKSPACE_DIR / STEPS_DIR),
+                )
+            except (RunTestsError, SystemExit) as exc:
+                err = f"{type(exc).__name__}: {exc}"
+                ts_print(f"[run_e2e_test] {step_id}: run_tests preflight "
+                         f"failed — recording harness_error instead of "
+                         f"aborting the flow: {err}", file=sys.stderr)
+                result = {
+                    "step_id": step_id,
+                    "round": self.state.retry_count,
+                    "label": "",
+                    "tests": list(test_cases or []),
+                    "ci_result": "harness_error",
+                    "passed": False,
+                    "can_commit": False,
+                    "requires_fix": False,
+                    "suite_results": {},
+                    "error": err,
+                }
         finally:
             self._quarantine_test_artifacts(
                 ascend_path, before_untracked,

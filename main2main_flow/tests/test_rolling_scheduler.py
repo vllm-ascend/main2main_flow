@@ -199,6 +199,26 @@ def test_two_overriders_serialize():
     assert no_overlap
 
 
+def test_same_file_node_entries_serialize():
+    """Sibling node IDs of one file share fixed ports; never overlap them."""
+    file_a = "tests/e2e/pull_request/one_card/test_shared.py::test_a"
+    file_b = file_a.replace("::test_a", "::test_b")
+    other = _t(1)
+    barrier = threading.Barrier(3)
+    fake = _FakeSuite([file_a, file_b, other],
+                      barriers={file_a: barrier, file_b: barrier,
+                                other: barrier})
+    results, _, _ = _execute_rolling(
+        [file_a, file_b, other], capacity=16, pool=_POOL16,
+        est_times={}, overriders=set(), pair_aligned=False,
+        preserve_order=False, launch=fake)
+    assert fake.met == set()  # the 3-party barrier can never be met
+    no_overlap = (fake.finished[file_a] <= fake.started[file_b]
+                  or fake.finished[file_b] <= fake.started[file_a])
+    assert no_overlap
+    assert {r["test"] for r in results} == {file_a, file_b, other}
+
+
 def test_re_dispatch_after_completion_fits_pool_sized_rounds():
     """6 four-card suites on 16 cards: 4 concurrent, then re-dispatch."""
     tests = [_t(4, i) for i in range(6)]

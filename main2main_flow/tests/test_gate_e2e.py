@@ -664,6 +664,19 @@ def test_exception_surfaces_as_error(monkeypatch, tmp_path):
     assert "npu exploded" in out["error"]
 
 
+def test_system_exit_surfaces_as_error(monkeypatch, tmp_path):
+    """run_tests preflight failures used to escape as SystemExit and kill the
+    whole flow (run 49610608086) instead of recording a gate error."""
+    f = _gate_e2e_flow(monkeypatch, tmp_path)
+
+    def boom(**kw):
+        raise SystemExit(1)
+
+    monkeypatch.setattr(flow_mod, "run_tests", boom)
+    out = f._run_gate_e2e(tmp_path / "quality_gate")
+    assert out["status"] == "error"
+
+
 def test_gate_e2e_summary_line(tmp_path, monkeypatch):
     monkeypatch.setattr(flow_mod, "WORKSPACE_DIR", tmp_path)
     gate_dir = tmp_path / "quality_gate"
