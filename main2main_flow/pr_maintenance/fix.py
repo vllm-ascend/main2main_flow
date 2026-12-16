@@ -139,6 +139,18 @@ _PYTEST_FAILED_RE = re.compile(r"^FAILED\s+(tests/\S+)", re.M)
 # round completed "verified".  `\s*` up front: the self-hosted runner's
 # step output may indent the colored summary lines.
 _PYTEST_ERROR_RE = re.compile(r"^\s*ERROR\s+(tests/\S+)", re.M)
+# "____ ERROR collecting tests/ut/foo.py ____" — pytest's ERRORS section
+# header.  Run 49774384996 / PR 26556: the cpu-ut batch runs
+# `pytest -n 8 -q -rs`, and `-rs` narrows the short summary to SKIPPED only,
+# so the `ERROR tests/ut/foo.py` line PR 25714 parsed is never printed —
+# one import error at collection failed the whole 897-target batch and the
+# scan read 0 targets from a log that carried the file name right here.
+# Like an ERROR summary line, a collection error has no case granularity:
+# the FILE is the target, because its tests never ran and a fix that
+# repairs the import must re-run all of them.
+_PYTEST_COLLECT_ERROR_RE = re.compile(
+    r"^\s*_{1,}\s*ERROR collecting\s+(tests/\S+?)\s*_{1,}\s*$", re.M
+)
 # The vllm checkout inside a selected-tests job log:
 # "From https://github.com/vllm-project/vllm\n * tag v0.34.0 -> FETCH_HEAD"
 # (the verified main pin is fetched as a commit sha).
@@ -203,11 +215,18 @@ def _extract_failed_targets(text: str) -> list[str]:
     file becomes a target, because its tests never ran and a fix that
     repairs the import must re-run all of them, not just the tests some
     other file failed.
+
+    A ``-q -rs`` batch narrows the short summary to SKIPPED and prints
+    neither FAILED nor ERROR lines (run 49774384996: 27908 passed, 1 error,
+    zero summary targets); pytest's ERRORS section header
+    ``____ ERROR collecting tests/ut/foo.py ____`` is the only per-file
+    trace such a log carries, so it routes the file too.
     """
     text = _monitor().normalize_log(text)
     found = [m.group(1) for m in _SUMMARY_FAILED_RE.finditer(text)]
     found += [m.group(1) for m in _PYTEST_FAILED_RE.finditer(text)]
     found += [m.group(1) for m in _PYTEST_ERROR_RE.finditer(text)]
+    found += [m.group(1) for m in _PYTEST_COLLECT_ERROR_RE.finditer(text)]
     return [t for t in dict.fromkeys(found) if t.startswith("tests/")]
 
 
@@ -245,7 +264,15 @@ def _download_job_log(repo: str, job_id: str, dest: Path) -> tuple[str, str]:
         return "", detail
 
     attempts = (
-        (["gh", "api", f"repos/{repo}/actions/jobs/{job_id}/logs"], True),
+        # --allow-escape-sequences: a newer gh CLI refuses to print a log
+        # that contains ANSI (run 49774384996: "the response contains
+        # terminal escape sequences; pass --allow-escape-sequences to
+        # output it anyway"), and the gh-run-view fallback below then
+        # emits the escapes caret-mangled as literal "^[" (handled in
+        # strip_ansi).  On an older gh the flag is unknown, the attempt
+        # fails, and the fallback runs — exactly the old behaviour.
+        (["gh", "api", "--allow-escape-sequences",
+          f"repos/{repo}/actions/jobs/{job_id}/logs"], True),
         (["gh", "run", "view", "--repo", repo, "--job", job_id, "--log"],
          False),
     )

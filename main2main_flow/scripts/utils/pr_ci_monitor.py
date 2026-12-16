@@ -78,6 +78,13 @@ _MYPY_ERROR_RE = re.compile(r"\.py:\d+: error:")
 # target at all.  Strip ANSI before every signature/regex read; the raw log
 # stays on disk untouched for the adapter.
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+# The caret-escaped spelling of the same CSI runs: a newer gh CLI does not
+# emit raw escapes from `gh run view --job ... --log` (the fix chain's
+# fallback download path), it converts ESC to the two literal characters
+# "^[" — run 49774384996's scan printed "^[[1;31m=== FAILED TEST LOGS ===^[[0m"
+# through normalize_log, so a colored marker escaped both spellings of the
+# line-anchored parsers below.  "^FAILED" (no bracket) never matches.
+_ANSI_CARET_RE = re.compile(r"\^\[\[[0-9;]*[A-Za-z]")
 
 # `gh run view --job <id> --log` prefixes every line with
 # "<job>\t<step>\t<timestamp> <message>" (cli/cli#13687: "the log lines you
@@ -219,8 +226,16 @@ def collapse_superseded(checks: list[dict]) -> tuple[list[dict], list[dict]]:
 
 def _fetch_job_logs(repo: str, job_id: str, dest: Path) -> str:
     """Download one job's log into dest; returns the text (empty on error)."""
-    r = subprocess.run(["gh", "api", f"repos/{repo}/actions/jobs/{job_id}/logs"],
-                       capture_output=True, text=True, timeout=300)
+    # --allow-escape-sequences: a newer gh CLI refuses to print a log that
+    # contains ANSI (run 49774384996: "the response contains terminal
+    # escape sequences; pass --allow-escape-sequences to output it
+    # anyway"), which made every colored cpu-ut log read as unreadable.
+    # On an older gh the flag is unknown, the call fails, and the empty
+    # return fails loudly downstream — the same behaviour as before.
+    r = subprocess.run(
+        ["gh", "api", "--allow-escape-sequences",
+         f"repos/{repo}/actions/jobs/{job_id}/logs"],
+        capture_output=True, text=True, timeout=300)
     text = r.stdout if r.returncode == 0 else ""
     if r.returncode != 0:
         ts_print(f"[pr-ci-watch] job log fetch failed ({job_id}): "
@@ -234,9 +249,11 @@ def strip_ansi(text: str) -> str:
 
     Every selected-tests job runs ``pytest --color=yes``; signature and
     failure-parsing code must read the stripped text (the raw log stays on
-    disk untouched for the adapter to read).
+    disk untouched for the adapter to read).  Both spellings are stripped:
+    the raw ESC form and the caret-escaped "^[" form a newer gh CLI emits
+    from ``gh run view --log`` (see ``_ANSI_CARET_RE``).
     """
-    return _ANSI_RE.sub("", text or "")
+    return _ANSI_CARET_RE.sub("", _ANSI_RE.sub("", text or ""))
 
 
 def normalize_log(text: str) -> str:

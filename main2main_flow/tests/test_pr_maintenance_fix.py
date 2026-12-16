@@ -175,6 +175,103 @@ def test_extract_failed_targets_survives_the_gh_line_prefix():
     assert fix._extract_vllm_ref(checkout) == "978ffa43bafcb845155318edb792259d56d09106"
 
 
+def test_extract_failed_targets_parses_the_rs_collection_error_header():
+    # Run 49774384996 / PR 26556: the cpu-ut batch runs `pytest -n 8 -q
+    # -rs`, and `-rs` narrows the short summary to SKIPPED — the
+    # `ERROR tests/...` line PR 25714 parsed is never printed there.  One
+    # import error at collection failed the whole 897-target batch
+    # ("27908 passed, 28 skipped, 1 xfailed, 1 error") and the scan read 0
+    # targets from a log whose only per-file trace is the ERRORS section
+    # header.
+    text = (
+        "\x1b[36m\x1b[1m=========================== ERRORS ============================\x1b[0m\n"
+        "\x1b[31m_______ ERROR collecting tests/ut/worker/test_minimax_m3_kv_cache.py _______\x1b[0m\n"
+        "Traceback:\n"
+        "tests/ut/worker/test_minimax_m3_kv_cache.py:11: in <module>\n"
+        "    from vllm.v1.core.kv_cache_utils import generate_scheduler_kv_cache_config\n"
+        "E   ImportError: cannot import name 'generate_scheduler_kv_cache_config'\n"
+        "\x1b[36m\x1b[1m=========================== short test summary info ===========================\x1b[0m\n"
+        "\x1b[33mSKIPPED\x1b[0m [4] tests/ut/attention/test_cache_store.py:252: needs A5\n"
+        "\x1b[32m27908 passed\x1b[0m, \x1b[33m28 skipped\x1b[0m, 1 xfailed, "
+        "\x1b[31m\x1b[1m1 error\x1b[0m\x1b[31m in 504.60s (0:08:24)\x1b[0m\n"
+    )
+    assert fix._extract_failed_targets(text) == [
+        "tests/ut/worker/test_minimax_m3_kv_cache.py"
+    ]
+
+
+def test_extract_failed_targets_survives_caret_escaped_color():
+    # A newer gh CLI does not emit raw escapes from `gh run view --job
+    # --log` (the fix chain's fallback download path): ESC arrives as the
+    # two literal characters "^[", so a colored marker escaped every
+    # line-anchored parser.  Run 49774384996 printed
+    # "^[[1;31m=== FAILED TEST LOGS ===^[[0m" through normalize_log — the
+    # evidence was there and no regex could read it.
+    text = (
+        "^[[36m^[[1m=========================== ERRORS ============================^[[0m\n"
+        "^[[31m____ ERROR collecting tests/ut/worker/test_minimax_m3_kv_cache.py ____^[[0m\n"
+        "^[[31mFAILED^[[0m tests/ut/models/test_hybrid.py::test_page_size[1-2]\n"
+    )
+    assert fix._extract_failed_targets(text) == [
+        "tests/ut/models/test_hybrid.py::test_page_size[1-2]",
+        "tests/ut/worker/test_minimax_m3_kv_cache.py",
+    ]
+
+
+def test_download_job_log_asks_gh_api_to_allow_escape_sequences(monkeypatch, tmp_path):
+    # The new gh CLI refuses to print a colored log ("the response contains
+    # terminal escape sequences; pass --allow-escape-sequences"), which
+    # routed every colored job log onto the caret-mangling gh-run-view
+    # fallback.  The primary attempt must opt in explicitly.
+    commands = []
+
+    class _Result:
+        returncode = 0
+        stdout = "FAILED tests/ut/a.py\n"
+        stderr = ""
+
+    def fake_run(cmd, **kwargs):
+        commands.append(cmd)
+        return _Result()
+
+    monkeypatch.setattr(fix.subprocess, "run", fake_run)
+    text, detail = fix._download_job_log(
+        "vllm-project/vllm-ascend", "42", tmp_path / "j.log")
+    assert text == "FAILED tests/ut/a.py\n"
+    assert detail == ""
+    assert commands[0][:1] == ["gh"]
+    assert "--allow-escape-sequences" in commands[0]
+    assert "repos/vllm-project/vllm-ascend/actions/jobs/42/logs" in commands[0]
+
+
+def test_download_job_log_falls_back_when_the_flag_is_unknown(monkeypatch, tmp_path):
+    # An older gh does not know --allow-escape-sequences: the attempt fails,
+    # the gh-run-view fallback runs, and its caret-escaped output is still
+    # parsable (strip_ansi handles both spellings).
+    class _Refused:
+        returncode = 1
+        stdout = ""
+        stderr = "unknown flag: --allow-escape-sequences"
+
+    class _Recovered:
+        returncode = 1
+        stdout = "^[[31mFAILED^[[0m tests/ut/a.py\n"
+        stderr = ""
+
+    commands = []
+
+    def fake_run(cmd, **kwargs):
+        commands.append(cmd)
+        return _Refused() if len(commands) == 1 else _Recovered()
+
+    monkeypatch.setattr(fix.subprocess, "run", fake_run)
+    text, detail = fix._download_job_log(
+        "vllm-project/vllm-ascend", "42", tmp_path / "j.log")
+    assert text == "^[[31mFAILED^[[0m tests/ut/a.py\n"
+    assert "recovered on attempt 2" in detail
+    assert fix._extract_failed_targets(text) == ["tests/ut/a.py"]
+
+
 def test_extract_vllm_ref_accepts_tag_branch_and_commit():
     assert (
         fix._extract_vllm_ref("From https://github.com/vllm-project/vllm\n * tag v0.34.0 -> FETCH_HEAD\n") == "v0.34.0"

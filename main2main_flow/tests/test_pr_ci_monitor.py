@@ -255,6 +255,17 @@ def test_normalize_log_drops_the_gh_line_prefix():
     assert mon.normalize_log("\x1b[31mFAILED\x1b[0m tests/ut/a.py\n") == "FAILED tests/ut/a.py\n"
 
 
+def test_normalize_log_strips_caret_escaped_color():
+    # A newer gh CLI converts ESC to the two literal characters "^[" in its
+    # log output (run 49774384996: the fix scan printed
+    # "^[[1;31m=== FAILED TEST LOGS ===^[[0m" through normalize_log), so
+    # both spellings of a colored marker must go.  "^FAILED" without the
+    # brackets is plain text and must survive.
+    assert mon.normalize_log("^[[31mFAILED^[[0m tests/ut/a.py\n") == "FAILED tests/ut/a.py\n"
+    assert mon.normalize_log("^[[1;31m=== FAILED TEST LOGS ===^[[0m\n") == "=== FAILED TEST LOGS ===\n"
+    assert mon.normalize_log("grep -E ^FAILED tests.txt\n") == "grep -E ^FAILED tests.txt\n"
+
+
 def test_extract_failure_files_reads_a_gh_prefixed_log():
     prefixed = (
         "E2E / cpu-ut\tRun the tests\t2026-12-07T16:20:00.1234567Z "
