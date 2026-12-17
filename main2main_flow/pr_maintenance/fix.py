@@ -2066,22 +2066,23 @@ def _apply_stage(pr: int, round_no: int, workspace: Path, evidence_root: Path | 
             f"agent edited CI configuration: {', '.join(blocked)}",
         )
 
-    ok, note = lint_gate(workspace)
-    if not ok:
-        return _fail(
-            pr,
-            f"[Bot]: main2main fix: ruff still fails after the auto-fix; nothing was pushed.\n\n```\n{note}\n```",
-            f"ruff still fails: {note.strip()[-500:]}",
-        )
-
-    ok, gate_output = verify_precommit(workspace)
-    gate_kind = "pre-commit"
+    # The ruff gate rides the same ONE bounded retry ladder as pre-commit
+    # and mypy.  Failing fast here burned the whole round's agent work on a
+    # duplicate the pre-rebase's auto-merge had created (PR 26608: the same
+    # adaptation landed on the branch and on main, worded just differently
+    # enough that git kept both hunks, and the duplicate keyword arguments
+    # surfaced only here — with no agent round left to delete one copy).
+    ok, gate_output = lint_gate(workspace)
+    gate_kind = "ruff"
     if ok:
-        # The pre-commit hooks never run mypy (it is a separate CI job step),
-        # so a shim that satisfies ruff can still be CI-red (PR 25740).
-        ok, mypy_output = verify_mypy(workspace)
-        if not ok:
-            gate_kind, gate_output = "mypy", mypy_output
+        ok, gate_output = verify_precommit(workspace)
+        gate_kind = "pre-commit"
+        if ok:
+            # The pre-commit hooks never run mypy (it is a separate CI job step),
+            # so a shim that satisfies ruff can still be CI-red (PR 25740).
+            ok, mypy_output = verify_mypy(workspace)
+            if not ok:
+                gate_kind, gate_output = "mypy", mypy_output
     if not ok:
         # One bounded in-job retry: hand the gate output back to the agent.
         try:
@@ -2098,12 +2099,17 @@ def _apply_stage(pr: int, round_no: int, workspace: Path, evidence_root: Path | 
         except (subprocess.TimeoutExpired, OSError) as exc:
             print(f"[main2main-pr] fix retry agent launch failed: {exc}", file=sys.stderr)
         drop_ci_changes(workspace, ci_snapshot)
-        ok, gate_output = verify_precommit(workspace)
-        gate_kind = "pre-commit"
+        # The whole ladder re-runs from ruff: the retry agent may have
+        # introduced new shapes the earlier gates have not seen.
+        ok, gate_output = lint_gate(workspace)
+        gate_kind = "ruff"
         if ok:
-            ok, mypy_output = verify_mypy(workspace)
-            if not ok:
-                gate_kind, gate_output = "mypy", mypy_output
+            ok, gate_output = verify_precommit(workspace)
+            gate_kind = "pre-commit"
+            if ok:
+                ok, mypy_output = verify_mypy(workspace)
+                if not ok:
+                    gate_kind, gate_output = "mypy", mypy_output
         if not ok:
             return _fail(
                 pr,

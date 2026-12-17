@@ -332,6 +332,18 @@ def build_fix_prompt(
             "",
             gate_retry,
         ]
+        if gate_kind in ("", "ruff", "pre-commit"):
+            lines += [
+                "",
+                "If the report names a DUPLICATE (repeated keyword argument, repeated",
+                "dict key, doubled import block): the pre-rebase auto-merged the same",
+                "adaptation onto both sides of the branch — it had already landed on",
+                "main through another pull request, worded slightly differently, so",
+                "git kept both copies without flagging a conflict. Delete ONE copy",
+                "(prefer the main/upstream wording, re-apply any branch-only nuance on",
+                "top); NEVER keep both copies — a duplicate keyword argument is a",
+                "syntax error and a repeated dict key silently overwrites a value.",
+            ]
     if coverage_retry:
         lines += [
             "",

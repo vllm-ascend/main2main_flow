@@ -1247,21 +1247,34 @@ def test_apply_round_two_continues_from_the_previous_branch(monkeypatch, tmp_pat
 def test_apply_stops_when_the_lint_gate_fails(monkeypatch, tmp_path):
     comments = []
     pushed = []
+    prompts = []
     evidence = scan_file(tmp_path)
     workspace = tmp_path / "ws"
     workspace.mkdir()
 
+    def fake_agent(prompt, ws, model):
+        prompts.append(prompt)
+        return _AgentResult()
+
     monkeypatch.setattr(fix, "gh_json", lambda args, payload=None: pull())
     monkeypatch.setattr(fix, "prepare_workspace", lambda ws, payload, ref=None: "")
     monkeypatch.setattr(fix, "snapshot_ci_config", lambda ws: {})
-    monkeypatch.setattr(fix, "run_agent", lambda prompt, ws, model: _AgentResult())
+    monkeypatch.setattr(fix, "run_agent", fake_agent)
     monkeypatch.setattr(fix, "drop_ci_changes", lambda ws, snap: [])
     monkeypatch.setattr(fix, "lint_gate", lambda ws: (False, "ruff 0.14.0: errors remained\nF401 feature.py:1"))
     monkeypatch.setattr(fix, "comment", lambda pr, body: comments.append(body))
     monkeypatch.setattr(fix, "git", lambda ws, *args, **kwargs: pushed.append(args) or "")
 
     assert fix.apply_stage(7, 1, workspace, evidence) == 1
-    assert comments and "ruff still fails" in comments[0]
+
+    # The ruff verdict got ONE bounded retry round carrying the gate output ...
+    assert len(prompts) == 2
+    assert "F401 feature.py:1" in prompts[1]
+    assert "ruff gate rejected" in prompts[1]
+    # ... and the ladder failure names the retry instead of failing fast.
+    assert comments and "local gates still fail" in comments[0]
+    assert "(ruff)" in comments[0]
+    assert "nothing was pushed" in comments[0]
     assert not any(args[0] == "push" for args in pushed)
 
 
@@ -1884,6 +1897,23 @@ def test_build_fix_prompt_names_the_gate_that_rejected_the_tree():
     assert "ruff/pre-commit gate rejected" in default
 
 
+def test_build_fix_prompt_names_the_duplicate_shape_for_ruff_retries():
+    # PR 26608: a duplicate keyword argument after the pre-rebase is the
+    # same adaptation auto-merged from both sides — the retry prompt must
+    # say to delete ONE copy instead of inventing a new shape.
+    prompt = agent.build_fix_prompt(
+        {"digest": "d"},
+        1,
+        gate_retry='invalid-syntax: Duplicate keyword argument "sliding_window_cache_dtype"',
+    )
+    assert "Delete ONE copy" in prompt
+    assert "NEVER keep both copies" in prompt
+
+    # The mypy gate never reports that shape, so its retry prompt stays lean.
+    mypy = agent.build_fix_prompt({"digest": "d"}, 1, gate_retry="attr-defined", gate_kind="mypy")
+    assert "Delete ONE copy" not in mypy
+
+
 def test_is_runtime_path_mirrors_the_e2e_runtime_slice():
     assert fix._is_runtime_path("vllm_ascend/hisparse/__init__.py")
     assert fix._is_runtime_path("tests/e2e/foo.py")
@@ -2096,6 +2126,38 @@ def test_apply_runs_one_mypy_gate_retry_and_pushes(monkeypatch, tmp_path):
     assert len(calls) == 2
     assert "mypy gate rejected" in calls[1]
     assert "attr-defined" in calls[1]
+    assert (evidence / "agent-trace-r1-retry.jsonl").exists()
+
+
+def test_apply_runs_one_ruff_gate_retry_and_pushes(monkeypatch, tmp_path):
+    # PR 26608: the pre-rebase auto-merged the same adaptation onto both
+    # sides, the duplicate keyword arguments surfaced at the ruff gate, and
+    # the old fail-fast path burned the round's agent work with no retry.
+    calls = []
+    evidence = scan_file(tmp_path)
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    _apply_harness(monkeypatch, tmp_path, calls)
+    monkeypatch.setattr(fix, "load_fix_summary", lambda: {})
+
+    state = {"lint_calls": 0}
+
+    def flaky_lint(ws):
+        state["lint_calls"] += 1
+        if state["lint_calls"] == 1:
+            return False, 'ruff 0.14.0: invalid-syntax: Duplicate keyword argument "sliding_window_cache_dtype"'
+        return True, "ruff clean"
+
+    monkeypatch.setattr(fix, "lint_gate", flaky_lint)
+
+    assert fix.apply_stage(7, 1, workspace, evidence) == 0
+
+    assert state["lint_calls"] == 2
+    assert len(calls) == 2
+    assert "ruff gate rejected" in calls[1]
+    # The retry prompt names the duplicate shape and how to resolve it.
+    assert "Duplicate keyword argument" in calls[1]
+    assert "Delete ONE copy" in calls[1]
     assert (evidence / "agent-trace-r1-retry.jsonl").exists()
 
 
