@@ -123,6 +123,10 @@ TEST_JOB_MARKERS = ("cpu-ut", "card-(part", "run-selected-tests")
 ARTIFACT_LIMIT_ENV = "MAIN2MAIN_FIX_MAX_ARTIFACT_MB"
 DEFAULT_MAX_ARTIFACT_MB = 512
 _ARTIFACT_TEXT_LIMIT = 4 * 1024 * 1024
+# Kill-switch for the apply stage's agent target extraction (see
+# `_merge_agent_targets`): `0` restores the scan-time refusal for a content
+# test job whose log yields no parsable pytest target.
+AGENT_TARGETS_ENV = "MAIN2MAIN_FIX_AGENT_TARGETS"
 
 # "  FAILED: tests/e2e/foo.py::test_bar" — run_selected_tests.sh's
 # === TEST SUMMARY === block.
@@ -754,6 +758,12 @@ def _build_digest(
             for target in job_targets:
                 for path in _target_log_paths(target, artifacts_root):
                     lines.append(f"per-target log ({target}): {path}")
+        elif _is_test_job(record["name"]):
+            lines.append(
+                "NOTE: the deterministic parser found no pytest target in this log. "
+                "Read the full log above and report every FAILED tests/** node id in "
+                "your summary's check_targets (see the rule in the instructions)."
+            )
         lines.append("log tail:")
         lines += _tail(_record_text(record))
     if infra:
@@ -1020,17 +1030,30 @@ def scan_stage(pr: int, round_no: int, source_run_id: str, wait_minutes: int) ->
     vllm_versions = list(dict.fromkeys(vllm_refs))
     version_targets = _version_targets_from_records(content, vllm_versions)
 
-    # Never publish an unverified fix: a content failure of a test job with no
-    # parsable pytest target makes `has_targets=false`, which skips the verify
-    # job, and write-back treats "skipped" as green — a silent unverified push
-    # (PR 24841).  Content with neither targets nor pre-commit findings has no
-    # local gate either, so it is refused for the same reason.
+    # A content test job whose log yields no parsable pytest target used to
+    # refuse the round right here ("no pytest target could be parsed",
+    # PR 24841).  That shape keeps recurring with every log layout the parser
+    # has not seen (the `-q -rs` FAILURES-section of PR 26608), so the
+    # refusal moved to the apply stage: the blind check is flagged
+    # `needs_target_extraction`, the fix agent reads its raw log and names
+    # the failed tests itself (validated against the worktree), and the round
+    # is refused only when the agent cannot resolve one either.  Content that
+    # is neither a test job (nothing for the agent to extract) nor pre-commit
+    # nor carries targets still refuses here — nothing in the chain could
+    # verify a fix for it.  `MAIN2MAIN_FIX_AGENT_TARGETS=0` restores the
+    # scan-time refusal.
     blind = [
         record["name"]
         for record in content
         if _is_test_job(record["name"]) and not record["targets"]
     ]
-    if blind or not (targets or precommit_failed):
+    agent_targets_disabled = os.environ.get(AGENT_TARGETS_ENV, "1").lower() in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+    if (blind and agent_targets_disabled) or not (targets or precommit_failed or blind):
         detail = blind or [record["name"] for record in content]
         body = [
             "[Bot]: main2main fix: the failing check(s) below run tests, but no pytest target "
@@ -1077,6 +1100,10 @@ def scan_stage(pr: int, round_no: int, source_run_id: str, wait_minutes: int) ->
         precommit_failed=precommit_failed,
         vllm_versions=vllm_versions,
         version_targets=version_targets,
+        # Content test jobs the deterministic parser read 0 targets from:
+        # the apply stage's fix agent extracts their failed node ids from
+        # the raw logs (see `_merge_agent_targets`).
+        needs_target_extraction=blind,
         # Machine-readable per-check view of the content failures: the apply
         # stage's coverage check (see `_uncovered_checks`) reads this to know
         # which checks the fix summary must account for.
@@ -1094,6 +1121,11 @@ def scan_stage(pr: int, round_no: int, source_run_id: str, wait_minutes: int) ->
     body = f"[Bot]: main2main fix (round {round_no}): {len(content)} failing check(s) to repair"
     if targets:
         body += f", {len(targets)} failed test target(s)"
+    if blind:
+        body += (
+            f"; {len(blind)} test-job check(s) carry failures the log parser could not "
+            "route — the fix agent reads their raw logs and names the failed tests itself"
+        )
     if precommit_failed:
         body += "; pre-commit"
     if infra:
@@ -1772,6 +1804,145 @@ def _targets_list_name(version: str) -> str:
     return f"failed-targets-{safe}.txt"
 
 
+# --- Agent target extraction (the FAILURES-section shape, PR 26608) ---
+#
+# The deterministic parser only knows the shapes it has already seen (a
+# FAILED/ERROR summary line, a collection-error header, a CodeQL finding
+# line).  A `pytest -q -rs` batch prints none of them for its FAILED tests:
+# `-rs` narrows the short summary to SKIPPED, so the only per-test trace is
+# the FAILURES section header `____ test_name[param] ____`, which matches no
+# signature.  PR 26608's refusing round read exactly that shape on the cpu-ut
+# lane and stopped with "no pytest target could be parsed".  Instead of
+# growing the regex list shape by shape — the NEXT unseen layout would need
+# another patch — the apply stage hands the blind check's raw log to the fix
+# agent, which reads prose far better than a signature list, and merges the
+# node ids it reports back into the scan after deterministic validation, so a
+# hallucinated target cannot steer the verification.
+
+# An agent-reported target must be a pytest node id rooted at tests/.
+_AGENT_TARGET_RE = re.compile(r"^tests/\S+\.py(::\S+)?$")
+
+
+def _validate_agent_target(workspace: Path, target) -> str:
+    """'' when *target* is verifiable, else the reason it is dropped."""
+    if not isinstance(target, str) or not _AGENT_TARGET_RE.match(target):
+        return "not a tests/** node id"
+    if not (workspace / _node_file(target)).exists():
+        return "file not present in the workspace (deleted by the fix or hallucinated)"
+    return ""
+
+
+def _match_check_key(name: str, candidates) -> str:
+    """The check_targets key matching *name*; agent-shortened keys are allowed."""
+    norm = _normalise_check_name(name)
+    for key in candidates:
+        candidate = _normalise_check_name(key)
+        if candidate and (candidate == norm or candidate in norm or norm in candidate):
+            return key
+    return ""
+
+
+def _merge_agent_targets(workspace: Path, scan: dict, summary: dict) -> dict:
+    """Merge the agent's extracted targets into the scan; return the report.
+
+    Only the checks the scan flagged ``needs_target_extraction`` (content
+    test jobs the deterministic parser read 0 targets from) are resolved
+    here.  The agent reports ``check_targets`` (check name -> node ids); a
+    flat ``targets``/``targets_fixed`` list is the fallback and joins EVERY
+    version bucket, mirroring the conservative rule an unresolvable vllm ref
+    already gets.  A blind check the agent read as runner/container noise
+    (disposition ``infra``) is reported instead of fixed; one it could not
+    resolve at all is returned in ``unresolved`` and refuses the round —
+    pushing it would move the PR head on a check nothing verified.
+    """
+    blind = [str(name) for name in scan.get("needs_target_extraction") or []]
+    report: dict = {"checks": {}, "infra_checks": [], "unresolved": []}
+    if not blind:
+        return report
+    checks = {
+        str(entry["name"]): entry for entry in scan.get("checks") or [] if entry.get("name")
+    }
+    mapping = scan.get("version_targets")
+    if not isinstance(mapping, dict):
+        mapping = {}
+    for ref in scan.get("vllm_versions") or []:
+        mapping.setdefault(str(ref), [])
+    raw = summary.get("check_targets")
+    if not isinstance(raw, dict):
+        raw = {}
+    infra_named = {
+        _normalise_check_name(item.get("check") or item.get("id") or "")
+        for item in summary.get("items") or []
+        if isinstance(item, dict) and str(item.get("disposition") or "").lower() == "infra"
+    }
+    infra_named.discard("")
+
+    merged: list[str] = list(scan.get("targets") or [])
+    for name in blind:
+        key = _match_check_key(name, raw)
+        valid: list[str] = []
+        dropped: list[dict] = []
+        for candidate in raw.get(key) or [] if key else []:
+            reason = _validate_agent_target(workspace, candidate)
+            if reason:
+                dropped.append({"target": candidate, "reason": reason})
+            elif candidate not in valid:
+                valid.append(candidate)
+        report["checks"][name] = {"key": key, "targets": valid, "dropped": dropped}
+        if not valid:
+            continue
+        ref = str(checks.get(name, {}).get("vllm_ref") or "")
+        buckets = [mapping.setdefault(ref, [])] if ref else list(mapping.values())
+        for bucket in buckets:
+            for target in valid:
+                if target not in bucket:
+                    bucket.append(target)
+        if name in checks:
+            check_targets = checks[name].setdefault("targets", [])
+            check_targets.extend(t for t in valid if t not in check_targets)
+        merged.extend(t for t in valid if t not in merged)
+
+    # Flat fallback: targets the agent reported without a check mapping join
+    # every version bucket (unattributable => verify everywhere) and resolve
+    # the checks check_targets did not cover.
+    flat: list[str] = []
+    for key in ("targets", "targets_fixed"):
+        values = summary.get(key) or []
+        flat.extend(str(value) for value in values if isinstance(value, str))
+    valid_flat = [
+        candidate
+        for candidate in dict.fromkeys(flat)
+        if not _validate_agent_target(workspace, candidate) and candidate not in merged
+    ]
+    if valid_flat:
+        for bucket in mapping.values():
+            for target in valid_flat:
+                if target not in bucket:
+                    bucket.append(target)
+        merged.extend(valid_flat)
+        for name in blind:
+            entry = report["checks"][name]
+            if not entry["targets"]:
+                entry["targets"] = list(valid_flat)
+                entry["source"] = "flat"
+                if name in checks:
+                    check_targets = checks[name].setdefault("targets", [])
+                    check_targets.extend(t for t in valid_flat if t not in check_targets)
+
+    for name in blind:
+        entry = report["checks"][name]
+        if entry["targets"]:
+            continue
+        if _normalise_check_name(name) in infra_named:
+            report["infra_checks"].append(name)
+        else:
+            report["unresolved"].append(name)
+    scan["targets"] = merged
+    if mapping:
+        scan["version_targets"] = mapping
+    return report
+
+
 def _route_for_verification(
     workspace: Path, scan: dict, guard: list[str] | None = None
 ) -> tuple[list[dict], list[dict], list[str]]:
@@ -2072,6 +2243,47 @@ def _apply_stage(pr: int, round_no: int, workspace: Path, evidence_root: Path | 
                     print("[main2main-pr] coverage retry agent failed; verification decides", file=sys.stderr)
             except (subprocess.TimeoutExpired, OSError) as exc:
                 print(f"[main2main-pr] coverage retry agent launch failed: {exc}", file=sys.stderr)
+
+    # Agent target extraction (PR 26608): the scan flagged content test jobs
+    # whose logs the deterministic parser could not read a pytest target from
+    # (the `-q -rs` FAILURES-section shape).  The prompt asked the agent to
+    # name those failed node ids itself; they are merged here, validated
+    # against the worktree, and the merge runs BEFORE the gates so a gate
+    # retry cannot lose them from a rewritten summary.  A blind check the
+    # agent read as runner/container noise (disposition "infra") is reported
+    # and rerun; one it could not resolve at all refuses the round — pushing
+    # it would move the PR head on a check nothing verified (the exact
+    # "unverified push" shape PR 24841's refusal guarded against).
+    if scan.get("needs_target_extraction"):
+        report = _merge_agent_targets(workspace, scan, load_fix_summary())
+        try:
+            (evidence_root / "agent-analysis.json").write_text(
+                json.dumps(report, indent=2), encoding="utf-8"
+            )
+        except OSError as exc:
+            print(f"[main2main-pr] could not write agent-analysis.json: {exc}", file=sys.stderr)
+        if report["infra_checks"]:
+            comment(
+                pr,
+                "[Bot]: main2main fix: the check(s) below carry runner/container failures "
+                "only — no test failure in their logs — so they are reported as "
+                "environmental and need a rerun, not a code fix:\n\n"
+                + "\n".join(f"- {name}" for name in report["infra_checks"]),
+            )
+        if report["unresolved"]:
+            detail = "\n".join(f"- {name}" for name in report["unresolved"])
+            return _fail(
+                pr,
+                "[Bot]: main2main fix: the failing check(s) below run tests, but no "
+                "pytest target could be parsed from the evidence — the deterministic "
+                "parser found nothing and the fix agent could not name a failed test "
+                "either, so a fix could not be verified:\n\n"
+                f"{detail}\n\n"
+                "Nothing was pushed. The agent's analysis is in `agent-analysis.json` "
+                "next to the round's evidence; re-run `/main2main --fix` or repair "
+                "manually.",
+                f"refused: no verifiable target for: {', '.join(report['unresolved'])}",
+            )
 
     blocked = drop_ci_changes(workspace, ci_snapshot)
     if blocked:

@@ -304,11 +304,34 @@ def build_fix_prompt(
             f"- Before writing the summary, run `git -C {workspace} status --porcelain`;",
             "  if none of your edits are listed, you edited the wrong tree — fix that first.",
         ]
+    blind = [str(name) for name in evidence.get("needs_target_extraction") or []]
+    if blind:
+        lines += [
+            "- The deterministic parser could not read a pytest target from the log",
+            "  of these failing check(s):",
+            *[f"  - {name}" for name in blind],
+            "  Their logs still carry the failures. Read each full log (the digest",
+            "  points at it) and extract every FAILED pytest node id yourself —",
+            "  `tests/...py::test_name[param]` shapes, e.g. from a FAILURES section",
+            "  header or a traceback. Report them in your summary as",
+            '  "check_targets": {"<check name>": ["tests/...", ...]}.',
+            "  Only real test failures count (an assertion/exception raised by a",
+            "  test). Runner/container errors (e.g. 'execCpToPod', 'Executing the",
+            "  custom container implementation failed') are NOT test failures: a",
+            '  check whose log shows only those gets disposition "infra" and an',
+            "  empty check_targets list — it is rerun, not fixed.",
+        ]
     lines += [
         f"- After editing, write {FIX_SUMMARY_FILE} with this schema:",
         '  {"summary": "...", "files": ["..."], "targets_fixed": ["tests/..."], "notes": "...",',
+        *(
+            ['   "check_targets": {"<check name>": ["tests/...::node", ...]},']
+            if blind
+            else []
+        ),
         '   "items": [{"check": "<failing check name>", "lane": "<vllm ref it failed on>",',
-        '              "root_cause": "...", "disposition": "fixed|not-fixable|test-deleted",',
+        '              "root_cause": "...",'
+        f'              "disposition": "{"fixed|not-fixable|test-deleted" + ("|infra" if blind else "")}",',
         '              "note": "..."}]}',
         "  Write exactly one item per failing check from the digest — the harness",
         "  checks the summary covers every one of them before verifying.",
@@ -324,7 +347,7 @@ def build_fix_prompt(
             "Inspect it first (`git log --oneline -5`, `git show`) so you understand what",
             "was already tried — the failures below survived it, do not repeat the same fix.",
         ]
-    if not evidence.get("targets"):
+    if not evidence.get("targets") and not blind:
         lines += [
             "",
             "This round has NO test targets — the failing checks carry no pytest",

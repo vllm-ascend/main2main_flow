@@ -232,6 +232,27 @@ def test_classify_log_never_calls_an_unreadable_log_infra():
     assert mon.classify_log(None) == "unknown"
 
 
+def test_classify_log_container_failures_are_infra_unless_tests_failed():
+    # The runner's custom-container copy step (execCpToPod & co) failing is
+    # infrastructure — it matches no content signature and falls to the
+    # infra default.  Trailing REAL test failures it must never flip the
+    # verdict the other way: content is checked before the default.
+    assert (
+        mon.classify_log("Executing the custom container implementation failed") == "infra"
+    )
+    assert (
+        mon.classify_log(
+            "execCpToPod: listing verification did not converge for /__w/_temp"
+        )
+        == "infra"
+    )
+    log = (
+        "=== FAILURES\nFAILED tests/ut/x.py::test_a - assert 1 == 2\n"
+        "Executing the custom container implementation failed\n"
+    )
+    assert mon.classify_log(log) == "content"
+
+
 def test_classify_log_strips_ansi_color():
     # run_selected_tests.sh runs `pytest -sv --color=yes`.
     colored = (

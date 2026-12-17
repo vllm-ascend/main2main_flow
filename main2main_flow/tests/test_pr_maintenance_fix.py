@@ -654,8 +654,10 @@ def test_scan_parses_targets_from_the_artifact_of_a_content_job(monkeypatch, tmp
 
 
 def test_scan_reports_why_a_content_job_has_no_targets(monkeypatch, tmp_path, capsys):
-    # A refusal leaves no evidence artifact behind (the upload is gated on
-    # has_fixables), so the job log itself must name what went wrong.
+    # The blind check is flagged for the apply stage's agent instead of
+    # refusing, and the stderr diagnostics still name what the deterministic
+    # parser saw — "FAILED to fetch the runner cache" is exactly the
+    # infra-disguised-as-content shape the agent dispositions as infra there.
     monkeypatch.setattr(fix, "EVIDENCE_DIR", tmp_path)
     monkeypatch.setattr(fix, "gh_json", lambda args, payload=None: pull())
     monkeypatch.setattr(fix, "comment", lambda pr, body: None)
@@ -671,11 +673,13 @@ def test_scan_reports_why_a_content_job_has_no_targets(monkeypatch, tmp_path, ca
         lambda repo, job_id, dest: ("weird\tstep\t2026-12-07T16:20:00Z FAILED to fetch the runner cache\n", ""),
     )
 
-    assert fix.scan_stage(7, 1, "", 10) == 1
+    assert fix.scan_stage(7, 1, "", 10) == 0
     stderr = capsys.readouterr().err
     assert "evidence line(s) carry FAILED but none parsed as a target" in stderr
     assert "FAILED to fetch the runner cache" in stderr
     assert "cpu-ut (vllm@abc) / cpu-ut card-(part 1-1): content" in stderr
+    scan = json.loads((tmp_path / "scan.json").read_text(encoding="utf-8"))
+    assert scan["needs_target_extraction"] == ["cpu-ut (vllm@abc) / cpu-ut card-(part 1-1)"]
 
 
 def test_scan_keeps_artifact_bundles_of_different_runs_apart(monkeypatch, tmp_path):
@@ -739,17 +743,15 @@ def test_artifact_text_keeps_the_tail_of_an_oversized_batch_log(monkeypatch, tmp
     assert len(text) < 300
 
 
-def test_scan_refuses_a_test_failure_with_no_parsable_target(monkeypatch, tmp_path, capsys):
-    # Without a target `has_targets` is false, the verify job is skipped and
-    # write-back treats "skipped" as green: an unverified push.  Refuse.
+def _blind_check_scan(monkeypatch, tmp_path, comments, name="cpu-ut (vllm@abc) / cpu-ut card-(part 1-1)"):
+    """One content-classified cpu-ut failure whose log yields no target."""
     monkeypatch.setattr(fix, "EVIDENCE_DIR", tmp_path)
-    comments = []
     monkeypatch.setattr(fix, "gh_json", lambda args, payload=None: pull())
     monkeypatch.setattr(fix, "comment", lambda pr, body: comments.append(body))
     monkeypatch.setattr(
         fix,
         "_await_checks",
-        lambda repo, sha, minutes: [check("cpu-ut (vllm@abc) / cpu-ut card-(part 1-1)", "failure", "10", "100")],
+        lambda repo, sha, minutes: [check(name, "failure", "10", "100")],
     )
     monkeypatch.setattr(fix, "_list_artifacts", lambda repo, run_id: [])
     monkeypatch.setattr(
@@ -759,16 +761,53 @@ def test_scan_refuses_a_test_failure_with_no_parsable_target(monkeypatch, tmp_pa
     )
     monkeypatch.setattr(monitor, "classify_log", lambda text: "content")
 
+
+def test_scan_flags_an_unparsable_test_failure_for_agent_extraction(monkeypatch, tmp_path, capsys):
+    # PR 26608's refusing run: a cpu-ut log whose `-q -rs` summary prints only
+    # SKIPPED lines — the FAILURES section carries the failed tests but
+    # matches no signature.  The scan no longer refuses: the blind check is
+    # flagged for the apply stage's fix agent, which reads the raw log and
+    # names the failed tests itself (validated against the worktree there).
+    comments = []
+    _blind_check_scan(monkeypatch, tmp_path, comments)
+
+    assert fix.scan_stage(7, 1, "", 10) == 0
+
+    assert json.loads(capsys.readouterr().out)["has_fixables"] is True
+    scan = json.loads((tmp_path / "scan.json").read_text(encoding="utf-8"))
+    assert scan["has_fixables"] is True
+    assert scan["needs_target_extraction"] == ["cpu-ut (vllm@abc) / cpu-ut card-(part 1-1)"]
+    assert scan["targets"] == []
+    assert comments and "fix agent reads their raw logs" in comments[0]
+
+
+def test_scan_agent_extraction_can_be_disabled(monkeypatch, tmp_path, capsys):
+    # MAIN2MAIN_FIX_AGENT_TARGETS=0 restores the scan-time refusal for a
+    # content test job with no parsable pytest target.
+    monkeypatch.setenv("MAIN2MAIN_FIX_AGENT_TARGETS", "0")
+    comments = []
+    _blind_check_scan(monkeypatch, tmp_path, comments)
+
     assert fix.scan_stage(7, 1, "", 10) == 1
+
     assert comments and "no pytest target could be parsed" in comments[0]
     assert "Nothing was pushed" in comments[0]
-    # The comment must not promise an evidence artifact: the upload is gated on
-    # has_fixables, so a refusal leaves nothing behind on GitHub.
-    assert "Evidence read:" in comments[0]
-    assert "stays on the runner" in comments[0]
-    assert "fix-evidence" not in comments[0]
     scan = json.loads((tmp_path / "scan.json").read_text(encoding="utf-8"))
     assert scan["has_fixables"] is False
+    assert json.loads(capsys.readouterr().out)["has_fixables"] is False
+
+
+def test_scan_still_refuses_content_without_targets_precommit_or_agent_extractable_evidence(
+    monkeypatch, tmp_path, capsys
+):
+    # A content failure in a NON-test job: there are no pytest node ids for
+    # the agent to extract and no local gate either, so the refusal stays.
+    comments = []
+    _blind_check_scan(monkeypatch, tmp_path, comments, name="docs-build")
+
+    assert fix.scan_stage(7, 1, "", 10) == 1
+
+    assert comments and "no pytest target could be parsed" in comments[0]
     assert json.loads(capsys.readouterr().out)["has_fixables"] is False
 
 
@@ -1274,6 +1313,193 @@ def test_apply_coverage_retry_can_be_disabled(monkeypatch, tmp_path):
 
     assert fix.apply_stage(7, 1, workspace, evidence) == 0
     assert len(calls) == 1
+
+
+BLIND_CHECK = "cpu-ut (vllm@v0.34.0) / cpu-ut card-(part 1-1)"
+
+
+def _blind_evidence(tmp_path, **overrides):
+    """A scan flagging one content test job the parser could not route."""
+    return scan_file(
+        tmp_path,
+        targets=[],
+        needs_target_extraction=[BLIND_CHECK],
+        checks=[{"name": BLIND_CHECK, "vllm_ref": "v0.34.0", "targets": []}],
+        vllm_versions=["v0.34.0"],
+        **overrides,
+    )
+
+
+def test_apply_merges_agent_extracted_targets(monkeypatch, tmp_path, capsys):
+    # PR 26608's refusing shape: the cpu-ut log only carries a FAILURES
+    # section, so the scan flags it; the fix agent reads the raw log and
+    # reports the failed node ids in check_targets.  They are validated
+    # against the worktree and routed exactly like parser-extracted ones.
+    calls = []
+    evidence = _blind_evidence(tmp_path)
+    workspace = tmp_path / "ws"
+    (workspace / "tests" / "ut").mkdir(parents=True)
+    (workspace / "tests" / "ut" / "foo.py").write_text("def test_x():\n    pass\n", encoding="utf-8")
+    _apply_harness(monkeypatch, tmp_path, calls)
+    routed = {}
+
+    def fake_route(ws, targets, list_name="failed-targets.txt"):
+        routed["targets"] = list(targets)
+        return [{"runner": "linux-amd64-cpu-2-hk", "tests": " ".join(targets)}]
+
+    monkeypatch.setattr(fix, "_route_targets", fake_route)
+    monkeypatch.setattr(
+        fix,
+        "load_fix_summary",
+        lambda: {
+            "items": [{"check": BLIND_CHECK, "disposition": "fixed"}],
+            "check_targets": {BLIND_CHECK: ["tests/ut/foo.py::test_x[param]"]},
+        },
+    )
+
+    assert fix.apply_stage(7, 1, workspace, evidence) == 0
+
+    assert routed["targets"] == ["tests/ut/foo.py::test_x[param]"]
+    result = json.loads(capsys.readouterr().out)
+    assert result["has_targets"] is True
+    assert "tests/ut/foo.py::test_x[param]" in result["targets"]
+    report = json.loads((evidence / "agent-analysis.json").read_text(encoding="utf-8"))
+    assert report["unresolved"] == []
+    assert report["checks"][BLIND_CHECK]["targets"] == ["tests/ut/foo.py::test_x[param]"]
+
+
+def test_apply_refuses_when_the_agent_cannot_name_a_target(monkeypatch, tmp_path):
+    # The blind check survives the agent round without a resolvable target:
+    # the old scan-time refusal moved here, with the agent's analysis as
+    # evidence instead of a bare "no pytest target could be parsed".
+    calls = []
+    comments = []
+    evidence = _blind_evidence(tmp_path)
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    _apply_harness(monkeypatch, tmp_path, calls)
+    monkeypatch.setattr(fix, "comment", lambda pr, body: comments.append(body))
+    monkeypatch.setattr(
+        fix,
+        "load_fix_summary",
+        lambda: {"items": [{"check": BLIND_CHECK, "disposition": "fixed"}]},
+    )
+
+    assert fix.apply_stage(7, 1, workspace, evidence) == 1
+
+    assert comments and "no pytest target could be parsed" in comments[0]
+    assert "could not name a failed test" in comments[0]
+    report = json.loads((evidence / "agent-analysis.json").read_text(encoding="utf-8"))
+    assert report["unresolved"] == [BLIND_CHECK]
+
+
+def test_apply_drops_agent_targets_not_in_the_workspace(monkeypatch, tmp_path):
+    # A hallucinated node id must not steer the verification: the file part
+    # does not exist in the worktree, so it is dropped and — nothing valid
+    # remaining — the round refuses with the reason recorded.
+    calls = []
+    comments = []
+    evidence = _blind_evidence(tmp_path)
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    _apply_harness(monkeypatch, tmp_path, calls)
+    monkeypatch.setattr(fix, "comment", lambda pr, body: comments.append(body))
+    monkeypatch.setattr(
+        fix,
+        "load_fix_summary",
+        lambda: {
+            "items": [{"check": BLIND_CHECK, "disposition": "fixed"}],
+            "check_targets": {BLIND_CHECK: ["tests/ut/ghost.py::test_x"]},
+        },
+    )
+
+    assert fix.apply_stage(7, 1, workspace, evidence) == 1
+
+    report = json.loads((evidence / "agent-analysis.json").read_text(encoding="utf-8"))
+    assert report["unresolved"] == [BLIND_CHECK]
+    dropped = report["checks"][BLIND_CHECK]["dropped"]
+    assert dropped and "not present" in dropped[0]["reason"]
+
+
+def test_apply_accepts_an_agent_infra_disposition_for_a_blind_check(monkeypatch, tmp_path, capsys):
+    # A blind check whose log carries only runner/container errors
+    # (execCpToPod & co): the agent dispositions it "infra", so the round
+    # proceeds on the OTHER check's targets and the infra one is reported,
+    # not fixed — it needs a rerun, not a code change.
+    other = "run-selected-tests (vllm@v0.34.0) / a2-1 card-(part 1-1)"
+    calls = []
+    comments = []
+    evidence = scan_file(
+        tmp_path,
+        targets=["tests/e2e/foo.py::test_bar"],
+        needs_target_extraction=[BLIND_CHECK],
+        checks=[
+            {"name": BLIND_CHECK, "vllm_ref": "v0.34.0", "targets": []},
+            {"name": other, "vllm_ref": "v0.34.0", "targets": ["tests/e2e/foo.py::test_bar"]},
+        ],
+        vllm_versions=["v0.34.0"],
+        version_targets={"v0.34.0": ["tests/e2e/foo.py::test_bar"]},
+    )
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    _apply_harness(monkeypatch, tmp_path, calls)
+    monkeypatch.setattr(fix, "comment", lambda pr, body: comments.append(body))
+    monkeypatch.setattr(
+        fix, "_route_targets", lambda ws, targets, list_name="failed-targets.txt": []
+    )
+    monkeypatch.setattr(
+        fix,
+        "load_fix_summary",
+        lambda: {
+            "items": [
+                {"check": BLIND_CHECK, "disposition": "infra"},
+                {"check": other, "disposition": "fixed"},
+            ]
+        },
+    )
+
+    assert fix.apply_stage(7, 1, workspace, evidence) == 0
+
+    assert any("environmental" in body and BLIND_CHECK in body for body in comments)
+    report = json.loads((evidence / "agent-analysis.json").read_text(encoding="utf-8"))
+    assert report["infra_checks"] == [BLIND_CHECK]
+    assert report["unresolved"] == []
+
+
+def test_merge_agent_targets_flat_fallback_joins_every_version(tmp_path):
+    # Targets reported without a check mapping are unattributable, so they
+    # verify on EVERY version — the conservative rule an unresolvable vllm
+    # ref already gets in the scan.
+    (tmp_path / "tests" / "ut").mkdir(parents=True)
+    (tmp_path / "tests" / "ut" / "foo.py").write_text("x", encoding="utf-8")
+    scan = {
+        "targets": [],
+        "vllm_versions": ["aaa", "v0.34.0"],
+        "version_targets": {"aaa": [], "v0.34.0": []},
+        "needs_target_extraction": ["cpu-ut (vllm@aaa)", "cpu-ut (vllm@v0.34.0)"],
+        "checks": [
+            {"name": "cpu-ut (vllm@aaa)", "vllm_ref": "aaa", "targets": []},
+            {"name": "cpu-ut (vllm@v0.34.0)", "vllm_ref": "v0.34.0", "targets": []},
+        ],
+    }
+    report = fix._merge_agent_targets(tmp_path, scan, {"targets": ["tests/ut/foo.py::test_x"]})
+    assert report["unresolved"] == []
+    assert scan["targets"] == ["tests/ut/foo.py::test_x"]
+    assert scan["version_targets"]["aaa"] == ["tests/ut/foo.py::test_x"]
+    assert scan["version_targets"]["v0.34.0"] == ["tests/ut/foo.py::test_x"]
+    assert report["checks"]["cpu-ut (vllm@aaa)"]["source"] == "flat"
+
+
+def test_build_fix_prompt_instructs_check_target_extraction():
+    prompt = agent.build_fix_prompt(
+        {"digest": "## Failing checks", "targets": [], "needs_target_extraction": [BLIND_CHECK]},
+        1,
+    )
+    assert "check_targets" in prompt
+    assert BLIND_CHECK in prompt
+    assert "execCpToPod" in prompt
+    # The no-target warning contradicts extraction; it must not fire here.
+    assert "NO test targets" not in prompt
 
 
 def test_apply_round_two_continues_from_the_previous_branch(monkeypatch, tmp_path, capsys):
