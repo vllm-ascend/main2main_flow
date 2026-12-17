@@ -70,6 +70,20 @@ _CONTENT_SIGS = ("=== FAILURES", "=== ERRORS", "AssertionError",
 # rerun budget and ended as "exhausted" instead of an adapter-fix round.
 _MYPY_ERROR_RE = re.compile(r"\.py:\d+: error:")
 
+# The repo's CodeQL gate (codeql_gate.py) fails the check with a listing of
+# findings — only NEW ones block; "(pre-existing on base)" ones are listed
+# but tolerated.  The log carries no pytest shape and no `py:LINE: error:`
+# mypy shape, so a real code defect fell through every signature to "infra"
+# (PR 26608: a new test bound its socket to '' = all interfaces) — report
+# only, plus a rerun of a deterministic analysis that reproduces it
+# byte-identically.  The finding lines name their own fix location:
+# "CodeQL finding (new): py/<query> at <path>:<line> - ...".
+_CODEQL_SIGS = ("CodeQL finding", "CodeQL alert introduced by this PR")
+# Root-cause paths for the watcher's own-diff triage: only NEW findings are
+# this PR's defect, pre-existing ones are the base's (and their files sit
+# outside the diff, which would wrongly lean the triage to "inherited").
+_CODEQL_PATH_RE = re.compile(r"CodeQL finding \(new\): \S+ at (?P<path>\S+\.py):\d+")
+
 # Every selected-tests job runs `pytest -sv --color=yes`
 # (run_selected_tests.sh), so the very markers above arrive wrapped in ANSI
 # SGR sequences: "\x1b[31mFAILED\x1b[0m tests/..." matches neither "FAILED "
@@ -288,6 +302,10 @@ def classify_log(text: str) -> str:
         return "content"
     if _MYPY_ERROR_RE.search(text):
         return "content"
+    if any(sig in text for sig in _CODEQL_SIGS):
+        # A CodeQL gate failure is a deterministic code finding, never an
+        # environment defect (see the comment on _CODEQL_SIGS).
+        return "content"
     # Failed with no recognizable content signature: setup/runner/cache
     # classes, where a rerun is both the diagnosis and the fix.
     return "infra"
@@ -298,7 +316,7 @@ def extract_failure_files(text: str) -> list[str]:
     seen: list[str] = []
     for line in normalize_log(text).splitlines():
         m = (_FRAME_RE.search(line) or _MARK_RE.search(line)
-             or _MYPY_RE.search(line))
+             or _MYPY_RE.search(line) or _CODEQL_PATH_RE.search(line))
         if m and m.group("path") not in seen:
             seen.append(m.group("path"))
     return seen

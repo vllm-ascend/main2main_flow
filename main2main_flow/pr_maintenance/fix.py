@@ -151,6 +151,17 @@ _PYTEST_ERROR_RE = re.compile(r"^\s*ERROR\s+(tests/\S+)", re.M)
 _PYTEST_COLLECT_ERROR_RE = re.compile(
     r"^\s*_{1,}\s*ERROR collecting\s+(tests/\S+?)\s*_{1,}\s*$", re.M
 )
+# "CodeQL finding (new): py/bind-socket-all-network-interfaces at tests/ut/
+# foo.py:730 - ..." — the repo's CodeQL gate.  Only NEW findings block
+# ("(pre-existing on base)" ones are listed but tolerated by the gate), and
+# the line carries no case granularity, so the FILE is the target: the fix
+# (rebinding a socket to loopback, or suppressing with justification) must
+# keep that test green.  PR 26608: the log matched neither a pytest nor a
+# mypy signature, classify_log called it infra, and the deterministic
+# analysis was "repaired" with a rerun that reproduced it byte-identically.
+_CODEQL_FINDING_RE = re.compile(
+    r"^\s*CodeQL finding \(new\):\s+\S+\s+at\s+(tests/\S+?\.py):\d+", re.M
+)
 # The vllm checkout inside a selected-tests job log:
 # "From https://github.com/vllm-project/vllm\n * tag v0.34.0 -> FETCH_HEAD"
 # (the verified main pin is fetched as a commit sha).
@@ -221,12 +232,18 @@ def _extract_failed_targets(text: str) -> list[str]:
     zero summary targets); pytest's ERRORS section header
     ``____ ERROR collecting tests/ut/foo.py ____`` is the only per-file
     trace such a log carries, so it routes the file too.
+
+    A NEW CodeQL gate finding counts as well (PR 26608): like a collection
+    error it has no case granularity, so the flagged ``tests/`` FILE is the
+    target — the fix must keep that test green.  Pre-existing-on-base
+    findings never block the gate and never route a target here.
     """
     text = _monitor().normalize_log(text)
     found = [m.group(1) for m in _SUMMARY_FAILED_RE.finditer(text)]
     found += [m.group(1) for m in _PYTEST_FAILED_RE.finditer(text)]
     found += [m.group(1) for m in _PYTEST_ERROR_RE.finditer(text)]
     found += [m.group(1) for m in _PYTEST_COLLECT_ERROR_RE.finditer(text)]
+    found += [m.group(1) for m in _CODEQL_FINDING_RE.finditer(text)]
     return [t for t in dict.fromkeys(found) if t.startswith("tests/")]
 
 

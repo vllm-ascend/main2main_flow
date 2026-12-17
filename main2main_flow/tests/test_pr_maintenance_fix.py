@@ -132,6 +132,28 @@ def test_extract_failed_targets_reads_collection_errors_as_file_targets():
     ]
 
 
+def test_extract_failed_targets_routes_new_codeql_findings_as_file_targets():
+    # PR 26608: the CodeQL gate failed on ONE new finding; the log matched
+    # neither a pytest nor a mypy signature, so the scan read zero targets
+    # and the (deterministic) failure was classified infra and "repaired"
+    # with a rerun that reproduced it byte-identically.  Only NEW findings
+    # block the gate, so only their files become targets — pre-existing
+    # ones are the base's, tolerated by the gate itself.
+    text = (
+        "Run gate=base-scripts/.github/workflows/scripts/codeql_gate.py\n"
+        "CodeQL finding (pre-existing on base): py/bind-socket-all-network-interfaces"
+        " at vllm_ascend/distributed/eplb/placement.py:233 - Binding a socket to all interfaces\n"
+        "CodeQL finding (new): py/bind-socket-all-network-interfaces at"
+        " tests/ut/distributed/ascend_store/test_request_lifecycle.py:730 -"
+        " Binding a socket to all interfaces (using [''](1)) is a security risk.\n"
+        "CodeQL finding (pre-existing on base): py/full-ssrf at tests/ut/x.py:736 - ...\n"
+        "Error: CodeQL alert introduced by this PR: Binding a socket to all interfaces\n"
+        "Error: 1 new CodeQL alert(s) introduced by this PR; fix the flagged code or suppress with justification.\n"
+    )
+    assert fix._extract_failed_targets(text) == [
+        "tests/ut/distributed/ascend_store/test_request_lifecycle.py"]
+
+
 def test_extract_failed_targets_survives_the_colored_collection_error():
     # The real a9450873 cpu-ut log: the runner prints the colored short
     # summary with possible leading whitespace, and a job whose ONLY
@@ -748,6 +770,45 @@ def test_scan_refuses_a_test_failure_with_no_parsable_target(monkeypatch, tmp_pa
     scan = json.loads((tmp_path / "scan.json").read_text(encoding="utf-8"))
     assert scan["has_fixables"] is False
     assert json.loads(capsys.readouterr().out)["has_fixables"] is False
+
+
+def test_scan_routes_a_codeql_gate_failure_as_a_fixable_target(monkeypatch, tmp_path, capsys):
+    # PR 26608's shape: the CodeQL gate is the ONLY failing check.  Its log
+    # yields the flagged test file as a target, so the round is fixable and
+    # verified by that test — instead of classified infra (report only,
+    # plus a rerun that reproduces the deterministic finding identically).
+    # The REAL classify_log runs here: this test is the proof it no longer
+    # calls the CodeQL gate's finding "infra".
+    monkeypatch.setattr(fix, "EVIDENCE_DIR", tmp_path)
+    comments = []
+    monkeypatch.setattr(fix, "gh_json", lambda args, payload=None: pull())
+    monkeypatch.setattr(fix, "comment", lambda pr, body: comments.append(body))
+    monkeypatch.setattr(
+        fix,
+        "_await_checks",
+        lambda repo, sha, minutes: [check("CodeQL gate", "failure", "10", "100")],
+    )
+    monkeypatch.setattr(fix, "_list_artifacts", lambda repo, run_id: [])
+    monkeypatch.setattr(
+        fix,
+        "_download_job_log",
+        lambda repo, job_id, dest: (
+            "CodeQL finding (new): py/bind-socket-all-network-interfaces at"
+            " tests/ut/distributed/ascend_store/test_request_lifecycle.py:730 -"
+            " Binding a socket to all interfaces (using [''](1)) is a security risk.\n"
+            "Error: CodeQL alert introduced by this PR; fix the flagged code or"
+            " suppress with justification.\n",
+            "",
+        ),
+    )
+
+    assert fix.scan_stage(7, 1, "", 10) == 0
+
+    assert json.loads(capsys.readouterr().out)["has_fixables"] is True
+    document = json.loads((tmp_path / "scan.json").read_text(encoding="utf-8"))
+    assert document["targets"] == [
+        "tests/ut/distributed/ascend_store/test_request_lifecycle.py"]
+    assert comments and "1 failing check(s) to repair" in comments[0]
 
 
 def test_scan_does_not_call_a_cancelled_only_head_green(monkeypatch, tmp_path, capsys):
@@ -1912,6 +1973,17 @@ def test_build_fix_prompt_names_the_duplicate_shape_for_ruff_retries():
     # The mypy gate never reports that shape, so its retry prompt stays lean.
     mypy = agent.build_fix_prompt({"digest": "d"}, 1, gate_retry="attr-defined", gate_kind="mypy")
     assert "Delete ONE copy" not in mypy
+
+
+def test_build_fix_prompt_carries_the_codeql_rule():
+    # The CodeQL gate's own error already says "fix the flagged code or
+    # suppress with justification" — the prompt must translate that into
+    # the concrete fix shapes (loopback bind first, annotated suppression
+    # as the gated fallback) instead of leaving the agent to guess.
+    prompt = agent.build_fix_prompt({"digest": "d"}, 1)
+    assert "CodeQL gate finding" in prompt
+    assert "'127.0.0.1'" in prompt
+    assert "annotation" in prompt
 
 
 def test_is_runtime_path_mirrors_the_e2e_runtime_slice():

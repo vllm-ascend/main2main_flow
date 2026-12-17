@@ -205,6 +205,25 @@ def test_classify_log_signatures():
                             " signal") == "infra"
 
 
+def test_classify_log_routes_codeql_gate_findings_as_content():
+    # PR 26608: the CodeQL gate's deterministic finding matched no pytest
+    # and no mypy signature, so it was classified infra — and a rerun
+    # reproduces a code-analysis finding byte-identically.
+    log = (
+        "CodeQL finding (new): py/bind-socket-all-network-interfaces at "
+        "tests/ut/distributed/ascend_store/test_request_lifecycle.py:730 - "
+        "Binding a socket to all interfaces\n"
+        "Error: CodeQL alert introduced by this PR: Binding a socket to all interfaces\n"
+    )
+    assert mon.classify_log(log) == "content"
+    # Only the NEW finding's file is this PR's root cause; pre-existing
+    # ones are the base's, and their files would sit outside the diff —
+    # routing them would wrongly lean the own-diff triage "inherited".
+    assert mon.extract_failure_files(
+        log + "CodeQL finding (pre-existing on base): py/full-ssrf at tests/ut/x.py:736\n"
+    ) == ["tests/ut/distributed/ascend_store/test_request_lifecycle.py"]
+
+
 def test_classify_log_never_calls_an_unreadable_log_infra():
     # PR 24841: an empty capture was classified "infra" and the PR was told
     # every failure looked environmental.  Unreadable is its own verdict.
