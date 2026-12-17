@@ -28,6 +28,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+from main2main_flow.scripts.utils.security_shapes import check_security_shapes
 from main2main_flow.scripts.utils.utils import (FORMAT_TIMEOUT_RC,
                                                 PRE_CI_FORMAT_AFTER_PATCH_FILE,
                                                 PRE_CI_FORMAT_AUTOFIX_FILE,
@@ -1996,8 +1997,8 @@ def run_check(ascend_path: str | Path, release_tag: str,
     burned ~3.5 h of CPU time that proved nothing the gate would not have
     proven once: run 47029546736 spent 4h51m wall clock for 21.7 min of
     real e2e.  The per-attempt checks that stay are the cheap, local ones
-    (version strings, temp files, broken imports, format, maintainability),
-    plus the release-lane ``release_lane``/import entries.
+    (version strings, temp files, broken imports, format, maintainability,
+    security shapes), plus the release-lane ``release_lane``/import entries.
 
     `artifact_dir` (the step directory) is where the format check writes its
     before/after tree patches when an auto-fix hook rewrote the working tree;
@@ -2083,6 +2084,26 @@ def run_check(ascend_path: str | Path, release_tag: str,
         })
         if not import_ok:
             all_passed = False
+
+    # The CI CodeQL gate's blocking literal shapes, scanned on the ADDED
+    # lines — a deterministic code defect the PR gate rejects, so it must
+    # never ship (PR 26608: the adapter's new test bound its socket to '').
+    # Same added-line set as version strings / maintainability; see
+    # security_shapes.py for the CI-semantics alignment (file-level
+    # pre-existing exemption per codeql_gate's (rule, path) key,
+    # '# codeql[...]' suppressions honored, MAIN2MAIN_SECURITY_SHAPES=0
+    # disables).
+    shapes = check_security_shapes(repo, added_lines)
+    shapes_ok = len(shapes["violations"]) == 0 or shapes.get("skipped", False)
+    checks.append({
+        "name": "security_shapes",
+        "passed": shapes_ok,
+        "detail": shapes["detail"],
+        "violations": shapes["violations"],
+        "skipped": shapes.get("skipped", False),
+    })
+    if not shapes_ok:
+        all_passed = False
 
     fmt = _check_format(repo, artifact_dir=Path(artifact_dir)
                         if artifact_dir else None)

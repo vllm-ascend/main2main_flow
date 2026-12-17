@@ -44,6 +44,7 @@ from main2main_flow.scripts.utils.pre_ci_check import (
     _ensure_mypy_venv,
     _full_import_scan_enabled,
 )
+from main2main_flow.scripts.utils.security_shapes import gate_security_shapes
 from main2main_flow.scripts.utils.ut_check import _triton_numpy_spec
 from main2main_flow.scripts.utils.utils import (
     PRE_CI_FORMAT_AUTOFIX_FILE,
@@ -60,7 +61,8 @@ _VLLM_MISSING_MODULE_SIGS = (
     'Cannot find implementation or library stub for module named "vllm.',
 )
 
-_ALL_CHECKS = ("format", "mypy", "mypy-tests-imports", "vllm-imports", "ut")
+_ALL_CHECKS = ("format", "mypy", "mypy-tests-imports", "vllm-imports",
+              "security-shapes", "ut")
 
 # Reduced UT rounds write their own transcript so the full-batch log stays
 # available to the fix adapter (a reduced round would otherwise truncate it:
@@ -70,12 +72,13 @@ _UT_REDUCED_LOG = "ut_gate_reduced.log"
 
 
 def _statics_parallel_enabled() -> bool:
-    """Whether the four read-only gate checks run concurrently.
+    """Whether the five read-only gate checks run concurrently.
 
     Default ON (2026-12-11): format must finish first (its ``--fix`` hooks
-    edit the tree) but mypy, mypy-tests-imports, vllm-imports and UT only
-    read the tree and wait on subprocesses, so serializing them wasted the
-    mypy minutes in front of a ~28-minute UT batch.
+    edit the tree) but mypy, mypy-tests-imports, vllm-imports,
+    security-shapes and UT only read the tree and wait on subprocesses, so
+    serializing them wasted the mypy minutes in front of a ~28-minute UT
+    batch.
     ``MAIN2MAIN_GATE_PARALLEL_STATICS=0`` restores the serial order, which is
     the switch to flip when a failure only reproduces with a busy box.
     """
@@ -171,12 +174,16 @@ def run_final_quality_gate(
     ``scope`` runs a REDUCED round: ``None`` (or ``{}``) certifies the
     whole gate.  Recognised keys:
 
-    ``checks``          check names to run (default: all five).  ``format``
+    ``checks``          check names to run (default: all six).  ``format``
                         always runs regardless — its ``--fix`` hooks mutate
                         the tree and must finish before anything reads it.
-                        ``vllm-imports`` also always runs: it is pure file
-                        I/O and is the only check that sees an upstream
-                        module deletion land on an UNCHANGED ascend file.
+                        ``vllm-imports`` and ``security-shapes`` also always
+                        run: both are pure file I/O — the former is the only
+                        check that sees an upstream module deletion land on
+                        an UNCHANGED ascend file, the latter catches an
+                        adapter fix introducing a CodeQL-gate blocking shape
+                        (PR 26608) that would otherwise only surface in CI
+                        after the push.
     ``ut_nodes``        node IDs / file paths for the UT batch (default:
                         the whole ``tests/ut`` set).
     ``ut_release``      also run the release-lane UT batch (default True).
@@ -250,7 +257,7 @@ def run_final_quality_gate(
     # the tree-durability incidents in AGENTS.md).
     fmt = _check_format(repo, artifact_dir=log_dir)
 
-    # The other four checks only READ the tree and wait on subprocesses, so
+    # The other five checks only READ the tree and wait on subprocesses, so
     # they run concurrently (same pattern as pre_ci_check's statics pool):
     # the round's wall clock becomes max(mypy, ut) instead of the sum.  Both
     # mypy calls use fresh_cache=True -> --no-incremental, so they share no
@@ -297,6 +304,13 @@ def run_final_quality_gate(
         # upstream module deletion on an unchanged ascend file.
         return _check_vllm_imports(repo, vllm_path, vllm_release_path)
 
+    def _run_security_shapes() -> dict:
+        # Always runs, even in a reduced round (like vllm-imports): it is
+        # milliseconds of file I/O over the diff, and an adapter-fix round
+        # that introduces a CodeQL-gate blocking shape must not learn about
+        # it from CI after the push (PR 26608).
+        return gate_security_shapes(repo)
+
     def _run_ut() -> dict:
         if run_ut:
             return _check_ut(
@@ -318,6 +332,7 @@ def run_final_quality_gate(
     _jobs = (("mypy", _run_mypy),
              ("mypy-tests-imports", _run_test_imports),
              ("vllm-imports", _run_imports_scan),
+             ("security-shapes", _run_security_shapes),
              ("ut", _run_ut))
     _results: dict[str, dict] = {}
     if _statics_parallel_enabled():
@@ -332,6 +347,7 @@ def run_final_quality_gate(
     mypy = _results["mypy"]
     test_imports = _results["mypy-tests-imports"]
     imports_scan = _results["vllm-imports"]
+    shapes = _results["security-shapes"]
     ut = _results["ut"]
 
     fmt_ok = len(fmt["violations"]) == 0 or fmt.get("skipped", False)
@@ -340,6 +356,7 @@ def run_final_quality_gate(
                   or test_imports.get("skipped", False))
     scan_ok = (len(imports_scan["violations"]) == 0
                or imports_scan.get("skipped", False))
+    shapes_ok = len(shapes["violations"]) == 0 or shapes.get("skipped", False)
     ut_ok = len(ut["violations"]) == 0 or ut.get("skipped", False)
 
     checks: list[dict] = []
@@ -363,6 +380,7 @@ def run_final_quality_gate(
     _add("mypy", mypy_ok, mypy)
     _add("mypy-tests-imports", imports_ok, test_imports)
     _add("vllm-imports", scan_ok, imports_scan)
+    _add("security-shapes", shapes_ok, shapes)
     _add("ut", ut_ok, ut, {
         # UT now only runs here, so the fix adapter MUST get the transcript
         # and the exact node IDs to narrow the next round with.
@@ -405,7 +423,7 @@ def run_final_quality_gate(
 
     if all_passed:
         ts_print("\n[final_quality_gate] PASSED (format + mypy + "
-                 "tests imports + vllm imports + UT clean)")
+                 "tests imports + vllm imports + security shapes + UT clean)")
         return True, []
 
     ts_print(f"\n[final_quality_gate] FAILED -> {gate_path}")

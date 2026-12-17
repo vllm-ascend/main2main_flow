@@ -71,8 +71,8 @@ def test_run_check_without_vllm_path_skips_mypy_ut(monkeypatch, tmp_path: Path) 
     assert called == []
     assert [c["name"] for c in result["checks"]] == [
         "version_strings", "temp_files", "torch_import_health",
-        "format", "commit_dispositions", "maintainability",
-        "release_lane"]
+        "security_shapes", "format", "commit_dispositions",
+        "maintainability", "release_lane"]
 
 
 def test_run_check_runs_mypy_ut_with_vllm_path(monkeypatch, tmp_path: Path) -> None:
@@ -776,7 +776,8 @@ def test_final_gate_runs_fresh_mypy_and_tests_import_audit(
     gate = json.loads((tmp_path / "quality_gate.json").read_text(
         encoding="utf-8"))
     assert [c["name"] for c in gate["checks"]] == [
-        "format", "mypy", "mypy-tests-imports", "vllm-imports", "ut"]
+        "format", "mypy", "mypy-tests-imports", "vllm-imports",
+        "security-shapes", "ut"]
 
 
 def test_final_gate_fails_on_missing_vllm_import_in_tests(

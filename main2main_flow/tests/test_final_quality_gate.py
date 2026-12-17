@@ -197,6 +197,10 @@ def _statics_harness(monkeypatch, tmp_path, order: list[str],
         _enter("vllm-imports")
         return ok("vllm-imports")
 
+    def fake_shapes(repo):
+        _enter("security-shapes")
+        return ok("security-shapes")
+
     def fake_ut(repo, vllm_path, **kw):
         _enter("ut")
         return {**ok("ut"), "log_path": "", "venv_python": "",
@@ -205,6 +209,7 @@ def _statics_harness(monkeypatch, tmp_path, order: list[str],
     monkeypatch.setattr(fqg, "_check_format", fake_format)
     monkeypatch.setattr(fqg, "_check_mypy", fake_mypy)
     monkeypatch.setattr(fqg, "_check_vllm_imports", fake_scan)
+    monkeypatch.setattr(fqg, "gate_security_shapes", fake_shapes)
     monkeypatch.setattr(fqg, "_check_ut", fake_ut)
     return fqg
 
@@ -213,15 +218,15 @@ def test_gate_statics_run_concurrently(monkeypatch, tmp_path):
     import threading
 
     order: list[str] = []
-    barrier = threading.Barrier(4)   # serial execution would time out here
+    barrier = threading.Barrier(5)   # serial execution would time out here
     fqg = _statics_harness(monkeypatch, tmp_path, order, barrier=barrier)
 
     passed, logs = fqg.run_final_quality_gate(
         tmp_path / "ascend", tmp_path / "vllm", tmp_path / "logs")
 
     assert passed is True
-    assert sorted(order[1:]) == ["mypy", "mypy-tests-imports", "ut",
-                                "vllm-imports"]
+    assert sorted(order[1:]) == ["mypy", "mypy-tests-imports",
+                                 "security-shapes", "ut", "vllm-imports"]
     assert order[0] == "format"      # --fix hooks must finish first
     assert logs == []
 
@@ -237,7 +242,8 @@ def test_gate_statics_report_order_is_stable(monkeypatch, tmp_path):
     data = json.loads((tmp_path / "logs" / "quality_gate.json").read_text(
         encoding="utf-8"))
     assert [c["name"] for c in data["checks"]] == [
-        "format", "mypy", "mypy-tests-imports", "vllm-imports", "ut"]
+        "format", "mypy", "mypy-tests-imports", "vllm-imports",
+        "security-shapes", "ut"]
 
 
 def test_gate_statics_serial_switch(monkeypatch, tmp_path):
@@ -250,7 +256,7 @@ def test_gate_statics_serial_switch(monkeypatch, tmp_path):
 
     assert passed is True
     assert order == ["format", "mypy", "mypy-tests-imports",
-                     "vllm-imports", "ut"]
+                     "vllm-imports", "security-shapes", "ut"]
 
 
 def test_gate_statics_harness_error_does_not_mask_others(monkeypatch, tmp_path):
@@ -268,7 +274,8 @@ def test_gate_statics_harness_error_does_not_mask_others(monkeypatch, tmp_path):
     assert data["harness_only"] is True
     # The other three still ran and reported green.
     greens = [c["name"] for c in data["checks"] if c["passed"]]
-    assert greens == ["format", "mypy-tests-imports", "vllm-imports", "ut"]
+    assert greens == ["format", "mypy-tests-imports", "vllm-imports",
+                      "security-shapes", "ut"]
 
 
 # ---- reserved full-certification fix round (2026-12-15) --------------------
