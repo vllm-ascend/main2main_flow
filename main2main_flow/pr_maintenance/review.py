@@ -62,14 +62,16 @@ def snapshot_ci_config(workspace: Path) -> dict[str, bytes]:
     return snapshot_guarded_files(workspace)
 
 
-def drop_ci_changes(workspace: Path, snapshot: dict[str, bytes]) -> list[str]:
+def drop_ci_changes(workspace: Path, snapshot: dict[str, bytes],
+                     phase: str = CI_GUARD_PHASE) -> list[str]:
     """Revert the agent's CI/tooling edits and return the paths it tried.
 
     ``ci_config_guard.restore`` rewrites the guarded files from *snapshot* but
     leaves the two vLLM pin files alone (the daily flow is their only writer),
-    so a pin edit is dropped here as well.
+    so a pin edit is dropped here as well.  *phase* names the calling chain in
+    the restore log (the rebase chain passes its own).
     """
-    touched = restore_guarded_files(workspace, snapshot, CI_GUARD_PHASE)
+    touched = restore_guarded_files(workspace, snapshot, phase)
     leftovers = [path for path in changed_paths(workspace) if path.startswith(".github/")]
     if leftovers:
         git(workspace, "checkout", "HEAD", "--", ".github")

@@ -345,3 +345,48 @@ def build_fix_prompt(
             "fixable here, say why in its summary item instead of leaving it out.",
         ]
     return "\n".join(lines)
+
+
+def build_rebase_retry_prompt(workspace: Path, lint_note: str) -> str:
+    """Build the agent prompt for the rebase chain's lint gate-retry round.
+
+    The rebase itself has already finished — git replayed the branch on
+    main and produced a tree — and only the lint gate's verdict stands
+    between that tree and the push.  The recurring post-rebase shape
+    (PR 26608) is a *duplicate*: the same adaptation reached the branch
+    twice, once from the branch side and once from main, worded just
+    differently enough that git auto-merged both hunks instead of
+    flagging a conflict — leaving a repeated keyword argument or dict
+    key behind.  The prompt says so explicitly: the fix is to delete ONE
+    copy, not to invent a new shape (the ``gate_retry`` convention; a
+    blind re-run without the gate output just reproduces the same tree).
+    """
+    lines = [
+        "You are repairing the Python lint errors of a vLLM Ascend branch that",
+        "was just rebased onto main by the main2main bot. The rebase itself is",
+        "done; only the lint errors below stand between the tree and the push.",
+        "",
+        "Rules:",
+        "- The dominant shape after a rebase: the SAME adaptation landed on both",
+        "  sides (this branch and main), worded slightly differently, so git kept",
+        "  both copies. A duplicate keyword argument, a repeated dict key or a",
+        "  doubled import block is exactly that — delete ONE copy. Prefer the",
+        "  main/upstream wording and re-apply any branch-only nuance on top of it;",
+        "  NEVER keep both copies.",
+        "- Make the smallest change that makes the lint output below pass.",
+        "- Do not touch .github/ workflows or configuration.",
+        "- Do not reformat unrelated code or add unrelated files.",
+        "- Do not run git commit or git push; the harness commits and publishes.",
+        "- Run `ruff check` and `ruff format` on the Python files you change when",
+        "  ruff is available.",
+        f"- The repository is checked out at {workspace}; edit files only there.",
+        "- Every other checkout on this machine is read-only — an edit outside",
+        "  the workspace is lost and makes this round look like a no-op.",
+        f"- Before finishing, run `git -C {workspace} status --porcelain`; if none",
+        "  of your edits are listed, you edited the wrong tree — fix that first.",
+        "",
+        "The ruff gate rejected the rebased tree:",
+        "",
+        lint_note,
+    ]
+    return "\n".join(lines)

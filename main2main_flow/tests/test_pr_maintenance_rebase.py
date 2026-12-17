@@ -5,10 +5,16 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from main2main_flow.pr_maintenance import agent
 from main2main_flow.pr_maintenance import github as gh
 from main2main_flow.pr_maintenance import rebase as rb
+from main2main_flow.pr_maintenance import review as rv
 from main2main_flow.pr_maintenance import workspace as ws
 from main2main_flow.scripts.utils.baseline_rebase import RebaseResult
+
+
+def _completed(returncode: int = 0, stdout: str = "transcript\n") -> subprocess.CompletedProcess:
+    return subprocess.CompletedProcess(args=[], returncode=returncode, stdout=stdout, stderr="")
 
 
 @pytest.fixture()
@@ -291,9 +297,35 @@ def test_rebase_commits_ruff_autofixes_before_the_push(monkeypatch, tmp_path):
     assert f"new head: `{'c' * 12}`" in comments[-1]
 
 
+def _patch_gate_retry(monkeypatch, prompts=None, agent_error=None, blocked=None):
+    """Stub the gate-retry round's agent, trace, and CI-guard dependencies.
+
+    ``run_agent``/``write_trace`` are module-level imports in ``rebase``;
+    ``snapshot_ci_config``/``drop_ci_changes`` are resolved from ``review``
+    at call time (the deferred import breaks the cycle), so the stubs live
+    there.  Returns a call counter for the agent round.
+    """
+    calls = {"agent": 0}
+
+    def fake_agent(prompt, workspace, model=None):
+        calls["agent"] += 1
+        if prompts is not None:
+            prompts.append(prompt)
+        if agent_error is not None:
+            raise agent_error
+        return _completed()
+
+    monkeypatch.setattr(rb, "run_agent", fake_agent)
+    monkeypatch.setattr(rb, "write_trace", lambda output, path: None)
+    monkeypatch.setattr(rv, "snapshot_ci_config", lambda workspace: {})
+    monkeypatch.setattr(rv, "drop_ci_changes", lambda workspace, snapshot, phase="": list(blocked or []))
+    return calls
+
+
 def test_rebase_stops_when_ruff_still_fails(monkeypatch, tmp_path):
     comments = []
     pushed = []
+    prompts = []
 
     def fake_rebase_pr_branch(workspace, sha):
         return {"ok": True, "mode": "adapter", "conflicts": [], "rounds": 1, "pin": "v1", "head": "b" * 40}
@@ -305,11 +337,155 @@ def test_rebase_stops_when_ruff_still_fails(monkeypatch, tmp_path):
     monkeypatch.setattr(rb, "fetch_upstream", lambda workspace: "u" * 40)
     monkeypatch.setattr(rb, "rebase_pr_branch", fake_rebase_pr_branch)
     monkeypatch.setattr(rb, "lint_gate", lambda workspace: (False, "ruff 0.14.0: errors remained\nF401 feature.py:1"))
+    agent_calls = _patch_gate_retry(monkeypatch, prompts=prompts)
     monkeypatch.setattr(rb, "push_with_lease", lambda workspace, ref, sha: pushed.append((ref, sha)))
     monkeypatch.setattr(rb, "comment", lambda pr, body: comments.append(body))
 
     assert rb.rebase(7, tmp_path / "ws", force=True) == 1
 
+    # One bounded retry round ran, its prompt carried the gate output ...
+    assert agent_calls["agent"] == 1
+    assert "F401 feature.py:1" in prompts[0]
+    # ... and the failure comment names it and still quotes the errors.
     assert comments and "ruff still fails" in comments[0]
+    assert "gate-retry round" in comments[0]
     assert "F401" in comments[0]
     assert pushed == []
+
+
+def test_rebase_gate_retry_repairs_the_tree(monkeypatch, tmp_path):
+    comments = []
+    pushed = []
+    prompts = []
+    gate = {"calls": 0}
+
+    def flaky_lint(workspace):
+        gate["calls"] += 1
+        # First verdict red (the duplicate keyword git auto-merged in), the
+        # post-retry re-check green (the agent deleted one copy).
+        return gate["calls"] > 1, "ruff 0.14.0: invalid-syntax: Duplicate keyword argument"
+
+    monkeypatch.setattr(rb, "gh_json", lambda *args, **kwargs: {"head": {"ref": "main2main_auto_1"}})
+    monkeypatch.setattr(rb, "is_auto_pr", lambda pull: (True, ""))
+    monkeypatch.setattr(rb, "is_conflicting", lambda pull: True)
+    monkeypatch.setattr(rb, "prepare_workspace", lambda workspace, payload: "a" * 40)
+    monkeypatch.setattr(rb, "fetch_upstream", lambda workspace: "u" * 40)
+    monkeypatch.setattr(
+        rb,
+        "rebase_pr_branch",
+        lambda workspace, sha: {"ok": True, "mode": "adapter", "conflicts": [], "rounds": 1, "pin": "v1", "head": "b" * 40},
+    )
+    monkeypatch.setattr(rb, "lint_gate", flaky_lint)
+    agent_calls = _patch_gate_retry(monkeypatch, prompts=prompts)
+    monkeypatch.setattr(rb, "changed_paths", lambda workspace: [])
+    monkeypatch.setattr(rb, "push_with_lease", lambda workspace, ref, sha: pushed.append((ref, sha)))
+    monkeypatch.setattr(rb, "update_baseline_if_current", lambda workspace: (True, "updated"))
+    monkeypatch.setattr(rb, "rearm_ci", lambda pr: None)
+    monkeypatch.setattr(rb, "comment", lambda pr, body: comments.append(body))
+
+    assert rb.rebase(7, tmp_path / "ws", force=True) == 0
+
+    assert gate["calls"] == 2
+    assert agent_calls["agent"] == 1
+    # The retry prompt names the workspace, the duplicate shape, and the gate output.
+    assert str(tmp_path / "ws") in prompts[0]
+    assert "ONE copy" in prompts[0]
+    assert "Duplicate keyword argument" in prompts[0]
+    # The repaired tree is pushed and the completion comment published.
+    assert pushed == [("main2main_auto_1", "a" * 40)]
+    assert "rebase completed" in comments[-1]
+
+
+def test_rebase_gate_retry_can_be_disabled(monkeypatch, tmp_path):
+    comments = []
+    monkeypatch.setenv("MAIN2MAIN_REBASE_GATE_RETRY", "0")
+
+    monkeypatch.setattr(rb, "gh_json", lambda *args, **kwargs: {"head": {"ref": "main2main_auto_1"}})
+    monkeypatch.setattr(rb, "is_auto_pr", lambda pull: (True, ""))
+    monkeypatch.setattr(rb, "is_conflicting", lambda pull: True)
+    monkeypatch.setattr(rb, "prepare_workspace", lambda workspace, payload: "a" * 40)
+    monkeypatch.setattr(rb, "fetch_upstream", lambda workspace: "u" * 40)
+    monkeypatch.setattr(
+        rb,
+        "rebase_pr_branch",
+        lambda workspace, sha: {"ok": True, "mode": "adapter", "conflicts": [], "rounds": 1, "pin": "v1", "head": "b" * 40},
+    )
+    monkeypatch.setattr(rb, "lint_gate", lambda workspace: (False, "ruff 0.14.0: F401 feature.py:1"))
+    agent_calls = _patch_gate_retry(monkeypatch)
+    monkeypatch.setattr(rb, "push_with_lease", lambda workspace, ref, sha: None)
+    monkeypatch.setattr(rb, "comment", lambda pr, body: comments.append(body))
+
+    assert rb.rebase(7, tmp_path / "ws", force=True) == 1
+
+    assert agent_calls["agent"] == 0
+    # The single-shot wording, without the retry suffix.
+    assert comments and "after the auto-fix;" in comments[0]
+    assert "gate-retry" not in comments[0]
+
+
+def test_rebase_gate_retry_refuses_ci_config_edits(monkeypatch, tmp_path):
+    comments = []
+    pushed = []
+
+    monkeypatch.setattr(rb, "gh_json", lambda *args, **kwargs: {"head": {"ref": "main2main_auto_1"}})
+    monkeypatch.setattr(rb, "is_auto_pr", lambda pull: (True, ""))
+    monkeypatch.setattr(rb, "is_conflicting", lambda pull: True)
+    monkeypatch.setattr(rb, "prepare_workspace", lambda workspace, payload: "a" * 40)
+    monkeypatch.setattr(rb, "fetch_upstream", lambda workspace: "u" * 40)
+    monkeypatch.setattr(
+        rb,
+        "rebase_pr_branch",
+        lambda workspace, sha: {"ok": True, "mode": "adapter", "conflicts": [], "rounds": 1, "pin": "v1", "head": "b" * 40},
+    )
+    monkeypatch.setattr(rb, "lint_gate", lambda workspace: (False, "ruff 0.14.0: F401 feature.py:1"))
+    agent_calls = _patch_gate_retry(monkeypatch, blocked=[".github/workflows/pr_test.yaml"])
+    monkeypatch.setattr(rb, "push_with_lease", lambda workspace, ref, sha: pushed.append((ref, sha)))
+    monkeypatch.setattr(rb, "comment", lambda pr, body: comments.append(body))
+
+    assert rb.rebase(7, tmp_path / "ws", force=True) == 1
+
+    assert agent_calls["agent"] == 1
+    assert any("CI configuration" in body for body in comments)
+    assert pushed == []
+
+
+def test_rebase_gate_retry_lets_the_gate_decide_after_a_launch_failure(monkeypatch, tmp_path):
+    comments = []
+    pushed = []
+
+    monkeypatch.setattr(rb, "gh_json", lambda *args, **kwargs: {"head": {"ref": "main2main_auto_1"}})
+    monkeypatch.setattr(rb, "is_auto_pr", lambda pull: (True, ""))
+    monkeypatch.setattr(rb, "is_conflicting", lambda pull: True)
+    monkeypatch.setattr(rb, "prepare_workspace", lambda workspace, payload: "a" * 40)
+    monkeypatch.setattr(rb, "fetch_upstream", lambda workspace: "u" * 40)
+    monkeypatch.setattr(
+        rb,
+        "rebase_pr_branch",
+        lambda workspace, sha: {"ok": True, "mode": "adapter", "conflicts": [], "rounds": 1, "pin": "v1", "head": "b" * 40},
+    )
+    monkeypatch.setattr(rb, "lint_gate", lambda workspace: (False, "ruff 0.14.0: F401 feature.py:1"))
+    agent_calls = _patch_gate_retry(
+        monkeypatch, agent_error=subprocess.TimeoutExpired(cmd="opencode", timeout=1))
+    monkeypatch.setattr(rb, "push_with_lease", lambda workspace, ref, sha: pushed.append((ref, sha)))
+    monkeypatch.setattr(rb, "comment", lambda pr, body: comments.append(body))
+
+    assert rb.rebase(7, tmp_path / "ws", force=True) == 1
+
+    # The launch failure was absorbed; the lint re-run decided the round.
+    assert agent_calls["agent"] == 1
+    assert comments and "ruff still fails" in comments[0]
+    assert pushed == []
+
+
+# --- Gate-retry prompt ---
+
+
+def test_build_rebase_retry_prompt_names_the_duplicate_rule_and_gate_output(tmp_path):
+    note = 'ruff 0.14.0: invalid-syntax: Duplicate keyword argument "sliding_window_cache_dtype"'
+    prompt = agent.build_rebase_retry_prompt(tmp_path, note)
+
+    assert str(tmp_path) in prompt
+    assert note in prompt
+    assert "ONE copy" in prompt
+    assert "NEVER keep both copies" in prompt
+    assert ".github/" in prompt

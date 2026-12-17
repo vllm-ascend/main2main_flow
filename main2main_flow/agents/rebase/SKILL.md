@@ -26,19 +26,26 @@ the file that satisfies both, not to pick a winner.
    drops mainline fixes; "take theirs" silently drops an adaptation that was
    verified by NPU tests in an earlier run. If both sides changed the same
    lines, merge their intents (rename, restructure, combine guards).
-3. **Never delete a conflicted file** to make the conflict go away. If the
+3. **When both sides added the same thing, keep ONE copy.** The recurring
+   main2main shape: the baseline's adaptation also landed on main through
+   another pull request, worded slightly differently, so both hunks appear
+   (even without a textual conflict). That is not a merge to combine — a
+   duplicate keyword argument is a syntax error and a repeated dict key
+   silently overwrites a value. Prefer the upstream wording and re-apply
+   any baseline-only nuance on top; **never keep both copies**.
+4. **Never delete a conflicted file** to make the conflict go away. If the
    upstream side removed a symbol the baseline still uses, adapt the baseline
    caller instead.
-4. **Never edit `tests/e2e/**`** — those cases are frozen.
-5. **Never edit `.github/**`.** The two pin files must keep the **baseline**
+5. **Never edit `tests/e2e/**`** — those cases are frozen.
+6. **Never edit `.github/**`.** The two pin files must keep the **baseline**
    values, exactly:
    `{pin_expected}`
    If a pin file is conflicted, its resolution is the baseline value.
-6. **Never run any `git` command** — no `add`, no `rebase --continue`, no
+7. **Never run any `git` command** — no `add`, no `rebase --continue`, no
    `rebase --abort`, no `checkout`, no `stash`. The flow stages the files and
    continues the rebase after checking your work. Running git yourself
    corrupts that state machine.
-7. **Leave no conflict markers** (`<<<<<<<`, `=======`, `>>>>>>>`) and keep
+8. **Leave no conflict markers** (`<<<<<<<`, `=======`, `>>>>>>>`) and keep
    every Python file syntactically valid. The flow parses every conflicted
    `.py`/`.pyi` file and rejects the round on a syntax error.
 

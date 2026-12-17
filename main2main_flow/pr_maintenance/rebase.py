@@ -10,6 +10,10 @@ PR-specific policy around it:
 * pushing is ``--force-with-lease`` against the head the job checked out;
 * a successful push re-arms ``ci-run`` because ``pr_test.yaml`` does not run on
   ``synchronize``;
+* a lint failure that survives the auto-fix gets one bounded gate-retry round
+  (the fix chain's ``gate_retry`` convention) before the tree is abandoned —
+  post-rebase duplicates (the same adaptation landed on both sides) are a
+  one-copy-deletion fix an agent with the gate output makes in one round;
 * ``pre_rebase`` is the push-free, comment-free variant the fix and
   resolve-review chains run BEFORE their agent rounds, so the agent works on
   the tree the verification will rebase onto.
@@ -18,9 +22,19 @@ PR-specific policy around it:
 from __future__ import annotations
 
 import contextlib
+import os
+import subprocess
 import sys
 from pathlib import Path
 
+from .agent import (
+    DEFAULT_MODEL,
+    build_rebase_retry_prompt,
+    entry_sha,
+    recover_agent_commit,
+    run_agent,
+    write_trace,
+)
 from .baseline_sync import update_baseline_if_current
 from .github import comment, gh_json, rearm_ci
 from .lint_guard import lint_gate
@@ -29,6 +43,11 @@ from .workspace import changed_paths, commit_changes, fetch_upstream, git, prepa
 
 REBASE_MAX_ROUNDS = 3
 REBASE_MAX_MINUTES = 45
+# The gate-retry round's evidence (transcript) and CI-guard phase.  The
+# trace directory follows the fix (/tmp/main2main-fix) and review
+# (/tmp/main2main-review) conventions.
+REBASE_TRACE_DIR = Path("/tmp/main2main-rebase")
+CI_GUARD_PHASE = "pr-maintenance-rebase"
 
 
 def rebase_pr_branch(workspace: Path, upstream_sha: str) -> dict:
@@ -142,13 +161,70 @@ def rebase(pr: int, workspace: Path, force: bool) -> int:
 
     # The rebase rounds may resolve conflicts with AI help; nothing it wrote
     # may reach the PR without passing the lint gate (auto-fixed in place,
-    # committed here so the push carries them).
+    # committed here so the push carries them).  A surviving failure gets ONE
+    # bounded retry round that sees the gate output before the tree is
+    # abandoned — the gate_retry convention the fix and resolve-review
+    # chains already use.  PR 26608 is the shape this repairs: git had
+    # auto-merged the same adaptation twice (once from the branch, once from
+    # main, worded just differently enough that git kept both hunks), the
+    # duplicate keyword arguments only surfaced here, and no agent round was
+    # left to delete one copy of them.  MAIN2MAIN_REBASE_GATE_RETRY=0
+    # restores the single-shot gate.
+    gate_retries = 1 if os.environ.get("MAIN2MAIN_REBASE_GATE_RETRY", "1") != "0" else 0
     ok, lint_note = lint_gate(workspace)
+    if not ok and gate_retries:
+        # Deferred import: review imports rebase (pre_rebase) at module level.
+        from .review import drop_ci_changes, snapshot_ci_config
+
+        entry = entry_sha(workspace)
+        ci_snapshot = snapshot_ci_config(workspace)
+        model = os.environ.get(
+            "MAIN2MAIN_MODEL_REBASE",
+            os.environ.get("MAIN2MAIN_MODEL", DEFAULT_MODEL),
+        )
+        try:
+            result = run_agent(
+                build_rebase_retry_prompt(workspace, lint_note), workspace, model)
+        except (subprocess.TimeoutExpired, OSError) as exc:
+            result = None
+            print(f"[main2main-pr] rebase gate-retry agent launch failed: {exc}", file=sys.stderr)
+        if result is not None:
+            write_trace(result.stdout, REBASE_TRACE_DIR / "agent-trace-retry.jsonl")
+            if result.returncode != 0:
+                detail = (result.stderr or result.stdout or "no output").strip()[-500:]
+                print(
+                    f"[main2main-pr] rebase gate-retry agent failed "
+                    f"(exit {result.returncode}): {detail}",
+                    file=sys.stderr,
+                )
+            else:
+                recover_agent_commit(workspace, entry)
+        # The retry agent is a new touch on the tree, outside baseline_rebase's
+        # own .github guard, so it gets the same mechanical CI-config guard
+        # the review and fix chains run around every agent round (run
+        # 35513059821: a "fixed" workflow yaml must never ride a green push).
+        blocked = drop_ci_changes(workspace, ci_snapshot, CI_GUARD_PHASE)
+        if blocked:
+            comment(
+                pr,
+                "[Bot]: the main2main rebase gate-retry agent edited CI configuration "
+                f"({', '.join(blocked)}). Those edits were discarded and nothing was "
+                "pushed; CI changes need a human pull request.",
+            )
+            print(
+                f"[main2main-pr] gate-retry agent edited CI configuration: {', '.join(blocked)}",
+                file=sys.stderr,
+            )
+            return 1
+        # The gate alone decides: a failed or timed-out agent round still gets
+        # its (unchanged) tree graded here.
+        ok, lint_note = lint_gate(workspace)
     if not ok:
+        suffix = " and one gate-retry round" if gate_retries else ""
         comment(
             pr,
             "[Bot]: main2main rebase produced a tree, but ruff still fails after the "
-            f"auto-fix; nothing was pushed.\n\n```\n{lint_note}\n```",
+            f"auto-fix{suffix}; nothing was pushed.\n\n```\n{lint_note}\n```",
         )
         print(f"[main2main-pr] ruff still fails: {lint_note.strip()[-500:]}", file=sys.stderr)
         return 1
