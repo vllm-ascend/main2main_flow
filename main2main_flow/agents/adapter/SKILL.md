@@ -190,6 +190,45 @@ pre-change behavior from memory.
   the gate would not block is how a step burns its whole retry budget — and
   the identical tree you re-emit will be handed straight back to you.
 
+## Root-cause attribution & prohibited shortcuts (BLOCKING)
+
+Every failure you handle — in adapt or fix mode — gets attributed BEFORE
+you edit anything, and the attribution goes into `analysis.md`. Three
+kinds:
+
+1. **upstream-change** — caused by an upstream commit in this step's
+   range. This is what main2main exists for: fix it in this PR.
+2. **ascend-pre-existing** — a vllm-ascend-main problem that reproduces
+   independently of this range's commits. Do NOT fix it in this PR:
+   record it in `analysis.md` (file, symptom, why it is unrelated to the
+   range) and move on. It does not block the upgrade; it belongs in a
+   separate ascend issue/PR.
+3. **environment** — container/driver/port/resource/concurrency problems
+   (e.g. two UT lanes colliding on fixed ports). Do NOT modify any code
+   or test config: record it as env-flake. The flow's flake retry / CI
+   rerun absorbs it.
+
+The following shortcuts are ABSOLUTELY PROHIBITED in a main2main PR —
+there is NO `# main2main-justification` exception channel for them. If
+the root cause genuinely seems to require one, write
+"needs human decision: <what and why>" in `analysis.md` and stop — a
+human decides in a separate ascend PR, never the adapter:
+
+- **Never lower a test's pass bar.** No reduced throughput/performance/
+  accuracy baselines, no lowered thresholds, no weakened golden values
+  or relaxed assertions — even when the evidence shows an
+  upstream-induced expected fluctuation. A legitimate fluctuation is a
+  human decision, not a main2main change.
+- **Never disable a feature to pass a case.** No turning off warmup /
+  warm-up, no disabling a kernel or code path, no flipped config
+  default, no env flag that bypasses the failing behavior — even when
+  upstream introduced a genuinely incompatible feature vllm-ascend
+  cannot support. Report it instead of switching it off.
+- **Never edit test code or config to work around an environment
+  problem.** A port conflict, a resource limit, a driver or container
+  quirk is `environment`; it never becomes a change to test files,
+  ports, concurrency limits or timeouts.
+
 ## Mainline-continuity rules (MANDATORY — check before editing)
 
 vllm-ascend main tracks two trees at once (upstream main + the pinned

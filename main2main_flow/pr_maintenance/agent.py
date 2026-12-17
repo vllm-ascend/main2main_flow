@@ -197,6 +197,13 @@ def build_prompt(
         "",
         "Rules:",
         "- Make the smallest correct code changes that address the feedback.",
+        "- Address only the feedback listed below. Do NOT fix pre-existing",
+        "  vllm-ascend-main issues you notice along the way — report them in",
+        "  the summary instead; they belong in a separate ascend PR. Never",
+        "  lower a test's pass bar (baselines, thresholds, golden values) or",
+        "  disable a feature (warmup, a kernel, a config default, an env flag)",
+        "  to satisfy a finding, and never edit test code/config to work",
+        "  around an environment problem.",
         "- Do not touch .github/ workflows or configuration.",
         "- Do not reformat unrelated code or add unrelated files.",
         "- Do not run git commit or git push; the harness commits and publishes.",
@@ -249,13 +256,30 @@ def build_fix_prompt(
     finishes "successfully" with an unchanged worktree, which the caller can
     only read as a no-op.  *gate_kind* names the local gate whose output
     ``gate_retry`` carries (``pre-commit`` / ``mypy``) so the retry prompt
-    does not blame ruff for a mypy finding.
+    does not blame ruff for a mypy finding.  The rules also demand a
+    root-cause attribution per failure (upstream / pre-existing / env) and
+    forbid the three rejected shortcuts outright (a lowered test bar, a
+    disabled feature, a test edit that works around the environment) —
+    those are human decisions in a separate ascend PR, never CI fixes.
     """
     lines = [
         "You are fixing the failing CI of a vLLM Ascend main2main pull request.",
         "",
         "Rules:",
         "- Fix the root cause of each failure with the smallest correct change.",
+        "- Attribute every failure BEFORE fixing: upstream-change (this PR's",
+        "  upstream range introduced it — fix it here), ascend-pre-existing",
+        "  (reproduces on vllm-ascend main independent of this PR — report it",
+        "  in your summary, do NOT fix it in this PR), or environment (a",
+        "  container/driver/port/resource/concurrency problem — do NOT edit",
+        '  code or test config; give the check disposition "infra").',
+        "- Never lower a test's pass bar (throughput/performance/accuracy",
+        "  baselines, thresholds, golden values, relaxed assertions) and never",
+        "  disable a feature (warmup, a kernel, a code path, a config default,",
+        "  an env flag) to make a check green — no exceptions, not even with",
+        "  evidence of an upstream-induced fluctuation. If the root cause",
+        "  genuinely seems to require one, say so in the summary instead: it",
+        "  is a human decision in a separate ascend PR, not a CI fix.",
         "- Every failing check in the digest names the vLLM lane it failed on; EACH",
         "  check must be addressed — fix it, or state in your summary why it cannot",
         "  be fixed here. Silently leaving one for a later round is a failed round.",
@@ -331,6 +355,7 @@ def build_fix_prompt(
         ),
         '   "items": [{"check": "<failing check name>", "lane": "<vllm ref it failed on>",',
         '              "root_cause": "...",'
+        '              "attribution": "upstream|pre-existing|env",'
         f'              "disposition": "{"fixed|not-fixable|test-deleted" + ("|infra" if blind else "")}",',
         '              "note": "..."}]}',
         "  Write exactly one item per failing check from the digest — the harness",

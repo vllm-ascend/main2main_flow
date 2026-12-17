@@ -34,7 +34,8 @@ Lines are relative to this file; read a section with `sed -n 'A,Bp' <this file>`
 | Dual-version dataclass fields | release-only `TypeError: __init__() missing N required positional argument(s)` or release mypy `[call-arg]`, main green | 537-585 |
 | Forwarding shim loses deleted override's contract | quality metric below golden (spec-decode acceptance), no crash, NO vllm_ascend frames in traceback | 586-627 |
 | Relocated or removed upstream module | mypy `import-not-found` for a `vllm.*` path/symbol gone from main, often in a file your diff never touched | 628-680 |
-| A fix must survive the repo's lint config | mypy re-reports the SAME errors every attempt while `format` is green and UT passes | 681-end |
+| A fix must survive the repo's lint config | mypy re-reports the SAME errors every attempt while `format` is green and UT passes | 681-755 |
+| Prohibited shortcuts (lower the bar / disable a feature / edit the test) | tempted to lower a baseline, disable warmup, or change test ports/timeouts to go green | 757-end |
 
 ## Version guard direction is inverted
 
@@ -752,4 +753,32 @@ dependency lacks a symbol vllm main imports unconditionally.
 
 **The justification marker does not apply**: `# main2main-justification:`
 exists for a new env var or a new patch module, never for lint evasion.
+
+## Prohibited shortcuts: lower the bar, disable a feature, edit the test
+
+**Symptom**: an e2e/UT failure you cannot attribute to a vllm_ascend frame,
+and the tempting fixes are: lower the case's throughput/accuracy baseline
+or threshold, turn off warmup, disable the kernel/path that fails, or
+change the test's port/concurrency/timeout because the environment
+conflicts.
+
+**Root cause (the trap)**: each of those shapes "passes" the case without
+fixing anything — the PR goes green on a weakened contract and reviewers
+reject it. They also hide the real attribution:
+
+- a throughput/golden fluctuation genuinely caused by an upstream
+  algorithm change is a HUMAN decision (a separate ascend PR), not a
+  main2main change;
+- an incompatible upstream feature that vllm-ascend cannot support is
+  reported, never silently switched off;
+- a port conflict between concurrent UT lanes, a resource limit, a
+  driver/container quirk is `environment` — it never becomes a test edit.
+
+**Prevention**: attribute BEFORE editing (adapter SKILL §"Root-cause
+attribution & prohibited shortcuts"): `upstream-change` → fix in this PR;
+`ascend-pre-existing` → record in analysis.md, do not touch the code;
+`environment` → record as env-flake, no code change. If the root cause
+seems to require lowering a bar or disabling a feature, write
+"needs human decision: <what and why>" in analysis.md and stop — these
+three shortcuts have no justification-marker exception channel.
 

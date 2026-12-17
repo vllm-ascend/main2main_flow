@@ -72,8 +72,11 @@ The diff is CUMULATIVE: it may contain code produced by an earlier run whose
 PR is still open. That code is in scope — a shape problem there blocks the
 same way as one this step introduced.
 
-Check these eight questions against the diff, in order. Any YES is a
-`maintainability` issue (severity "high"), not a style note:
+Check these ten questions against the diff, in order. Any YES on questions
+1-8 is a `maintainability` issue (severity "high"), not a style note.
+Questions 9/10 are in a WARNING staged rollout: report a YES as a
+`maintainability` issue with severity "medium", and never fail the verdict
+on them alone — they are being calibrated before promotion to blocking.
 
 1. Was ANY newly added callable — a method, function,
    `_impl`/`_main`/`_compat` variant, or module-level capability probe
@@ -106,11 +109,24 @@ Check these eight questions against the diff, in order. Any YES is a
    every round and the same mypy error loops until the budget is gone. The
    accepted shape is `obj.__dict__["CONST"] = value`, a `ModuleType` filled
    through `__dict__` assignment, or a `vllm_version_is` branch.
+9. Does the diff lower a test's pass bar — a reduced throughput/
+   performance/accuracy baseline, a lowered threshold, a weakened golden
+   value or a relaxed assertion — or disable a feature (a warmup/warm-up
+   skip, a disabled kernel or code path, a flipped config default, an
+   env-flag bypass) to make a failing check go green?
+10. Does the diff edit test code/config to work around an environment
+    problem (a port conflict, a resource limit, a container/driver
+    quirk), or fix a problem unrelated to this range's upstream commits
+    (a pre-existing vllm-ascend-main issue)?  Either belongs outside this
+    PR: environment problems are recorded, never coded around, and a
+    pre-existing issue goes in a separate ascend PR.
 
 Allowed shapes (never report these): a new defaulted parameter added to the
 signature; the two-`def` form under `vllm_version_is`; a base-class attribute
 that upstream reads at runtime being accepted and set; editing an EXISTING
-patch module; reading an ALREADY EXISTING `VLLM_ASCEND_*` variable.
+patch module; reading an ALREADY EXISTING `VLLM_ASCEND_*` variable; a
+pre-existing or environment issue recorded ONLY in analysis prose — it is
+a finding (Q9/Q10) only when its "fix" lands in the diff.
 
 Exception channel for 6 and 7 only: a `# main2main-justification: <reason>`
 comment on the offending line, on the line above it, or among the first few
@@ -118,7 +134,9 @@ lines of a new file makes it a NON-finding — but only when the reason names
 a concrete upstream contract or container fact (e.g. "upstream added this
 switch in vllm#xxxx", "the release tree's op has no equivalent"). A bare
 marker, an empty reason, or a reason that restates the change ("needed for
-compatibility") is still a finding.
+compatibility") is still a finding. Questions 9 and 10 have NO exception
+channel: a justification marker never excuses a lowered baseline, a
+disabled feature, or a test edit that works around the environment.
 
 Calibration: PR #20156 is the rejected shape (new `_add_cached_input_id`,
 `find_spec` probe, `draft_split[:3]`, config edit); PR #20223 is the
@@ -154,3 +172,5 @@ issue means "rewrite the shape" — replace the added helper/state/probe with
 one guarded branch, per the Mainline-continuity rules; it does NOT mean
 "add a guard around the helper". Pure formatting taste (naming, comment
 wording, ordering) stays non-blocking — use severity "low" for those.
+Issues raised from checklist questions 9/10 stay severity "medium" and
+never produce verdict "fail" by themselves during the warning rollout.
