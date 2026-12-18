@@ -72,8 +72,8 @@ The diff is CUMULATIVE: it may contain code produced by an earlier run whose
 PR is still open. That code is in scope — a shape problem there blocks the
 same way as one this step introduced.
 
-Check these ten questions against the diff, in order. Any YES on questions
-1-8 is a `maintainability` issue (severity "high"), not a style note.
+Check these eleven questions against the diff, in order. Any YES on questions
+1-8 or 11 is a `maintainability` issue (severity "high").
 Questions 9/10 are in a WARNING staged rollout: report a YES as a
 `maintainability` issue with severity "medium", and never fail the verdict
 on them alone — they are being calibrated before promotion to blocking.
@@ -120,6 +120,11 @@ on them alone — they are being calibrated before promotion to blocking.
     (a pre-existing vllm-ascend-main issue)?  Either belongs outside this
     PR: environment problems are recorded, never coded around, and a
     pre-existing issue goes in a separate ascend PR.
+11. Does the adaptation unnecessarily diverge from upstream code
+    structure, control flow or execution order? Check the corresponding
+    upstream patch or source before reporting a finding. Exclude
+    pre-existing differences, upstream refactors and changes required
+    for Ascend or dual-version compatibility.
 
 Allowed shapes (never report these): a new defaulted parameter added to the
 signature; the two-`def` form under `vllm_version_is`; a base-class attribute

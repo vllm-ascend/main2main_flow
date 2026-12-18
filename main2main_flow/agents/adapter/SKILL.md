@@ -282,6 +282,13 @@ and in the push-time maintainability gate.
    marker, rules 7/8 are BLOCKING in adapter-qa and in the gate. Never use
    the marker to restate the change ("needed for compatibility") — the
    reason must name the upstream contract or container fact.
+10. **Preserve upstream structure.** For copied or overridden upstream
+    implementations (e.g. schedulers), prioritize consistency with
+    upstream code structure, control flow and execution order. Apply
+    changes at the narrowest corresponding location. Avoid unrelated
+    restructuring, including within affected functions. Follow upstream
+    refactors where applicable and explain any necessary divergence
+    for Ascend or dual-version compatibility.
 
 Sanctioned shapes, in decision order:
 
