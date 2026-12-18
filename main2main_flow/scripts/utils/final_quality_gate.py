@@ -69,6 +69,29 @@ _ALL_CHECKS = ("format", "mypy", "mypy-tests-imports", "vllm-imports",
 # the main lane opens the log with write_text).
 _UT_FULL_LOG = "ut_gate.log"
 _UT_REDUCED_LOG = "ut_gate_reduced.log"
+# Serial confirmation transcript for failures the parallel UT lanes produced
+# (see _run_ut); separate so the parallel round's log stays available.
+_UT_SERIAL_CONFIRM_LOG = "ut_gate_serial_confirm.log"
+
+
+def _ut_serial_confirm_enabled() -> bool:
+    """Whether a failed parallel UT run gets a serial lane confirmation.
+
+    Default ON.  The main and release UT lanes run as separate processes,
+    but several tests bind fixed ports (disaggregated_prefill_v1 proxy
+    examples) or share a ``/tmp`` RPC path, so concurrent lanes can collide
+    and report 502/503/`Address already in use` even when the adapted tree is
+    fine (run 50108541407 lost its PR exactly there).  The fallback costs
+    nothing on a green full pass: only after parallel failures does the gate
+    re-run the failed targets with the lanes serialized, and only then may
+    it treat failures that no longer reproduce as cross-lane environment
+    collisions.  ``MAIN2MAIN_UT_SERIAL_CONFIRM=0`` restores the old strict
+    verdict (and also stops reduced rounds from running the lanes serially
+    up front).
+    """
+    return os.environ.get(
+        "MAIN2MAIN_UT_SERIAL_CONFIRM", "1").lower() not in (
+            "0", "false", "no", "off")
 
 
 def _statics_parallel_enabled() -> bool:
@@ -312,22 +335,116 @@ def run_final_quality_gate(
         return gate_security_shapes(repo)
 
     def _run_ut() -> dict:
-        if run_ut:
-            return _check_ut(
-                repo, vllm_path,
-                vllm_release_path=vllm_release_path if ut_release else None,
-                release_tag=release_tag,
-                node_ids=ut_nodes,
-                log_path=log_dir / (
-                    _UT_REDUCED_LOG if ut_nodes else _UT_FULL_LOG),
-            )
         if not ut_env_on:
             ts_print("[final_quality_gate] UT gate DISABLED via "
                      "MAIN2MAIN_UT_GATE=0 — skipping _check_ut")
             return {"violations": [],
                     "detail": "UT gate disabled (MAIN2MAIN_UT_GATE=0)",
                     "skipped": True, "harness_error": False}
-        return _not_run("ut")
+        if not run_ut:
+            return _not_run("ut")
+
+        confirm_on = _ut_serial_confirm_enabled()
+        ut_log = log_dir / (_UT_REDUCED_LOG if ut_nodes else _UT_FULL_LOG)
+        # A reduced round is small and its target list is usually exactly the
+        # port-sharing tests that collided in the previous parallel round:
+        # run the lanes one at a time from the start (no parallel + confirm
+        # double pass).  A full round stays parallel-first so a green pass
+        # pays no extra time.
+        initial_kw: dict = {}
+        if confirm_on and ut_nodes:
+            initial_kw["lanes_parallel"] = False
+        initial = _check_ut(
+            repo, vllm_path,
+            vllm_release_path=vllm_release_path if ut_release else None,
+            release_tag=release_tag,
+            node_ids=ut_nodes,
+            log_path=ut_log,
+            **initial_kw,
+        )
+        if (not confirm_on or not initial.get("violations")
+                or initial.get("skipped")
+                or not initial.get("lanes_parallel")):
+            return initial
+
+        nodes = [n for n in (initial.get("blocking_nodes") or []) if n]
+        if not nodes or initial.get("blocking_unparsed"):
+            # Timeout / collection crash without node granularity: no safe
+            # narrower serial re-run exists, so keep the strict verdict.
+            initial["serial_confirmation"] = {
+                "performed": False,
+                "reason": "parallel UT failures lack node granularity",
+                "log_path": "",
+            }
+            return initial
+
+        original = len(initial.get("violations") or [])
+        ts_print(
+            f"[final_quality_gate] UT parallel-lane failure(s): {original} — "
+            f"re-running {len(nodes)} failed target(s) with lanes serialized "
+            f"({_UT_SERIAL_CONFIRM_LOG}) ...")
+        serial_log = log_dir / _UT_SERIAL_CONFIRM_LOG
+        confirm = _check_ut(
+            repo, vllm_path,
+            vllm_release_path=vllm_release_path if ut_release else None,
+            release_tag=release_tag,
+            node_ids=nodes,
+            log_path=serial_log,
+            lanes_parallel=False,
+        )
+        remaining = len(confirm.get("violations") or [])
+        meta = {
+            "performed": True,
+            "lanes_parallel_first": True,
+            "cleared": 0,
+            "remaining": remaining,
+            "log_path": str(serial_log),
+            "parallel_log_path": initial.get("log_path", ""),
+            "harness_error": bool(confirm.get("harness_error")),
+            "skipped": bool(confirm.get("skipped")),
+        }
+        if remaining and not confirm.get("skipped"):
+            # The serial run is authoritative: nodes that still fail are
+            # real blockers; those that passed only under parallel load were
+            # cross-lane environment collisions.
+            confirm["detail"] = (
+                f"serial confirmation of {original} parallel-lane UT "
+                f"failure(s) still fails: {confirm.get('detail', '')}")
+            confirm["serial_confirmation"] = {
+                **meta,
+                "cleared": max(0, original - remaining),
+            }
+            ts_print(
+                f"[final_quality_gate] UT serial confirmation kept {remaining} "
+                f"failure(s) after clearing {max(0, original - remaining)} "
+                f"cross-lane failure(s)")
+            return confirm
+        if not remaining and not confirm.get("skipped") \
+                and not confirm.get("harness_error"):
+            initial["violations"] = []
+            initial["failed_nodes"] = []
+            initial["blocking_nodes"] = []
+            initial["blocking_unparsed"] = 0
+            initial["detail"] = (
+                f"{initial.get('detail', '')}; {original} parallel-lane UT "
+                f"failure(s) cleared by serial lane confirmation "
+                f"(cross-lane environment collision)")
+            initial["serial_confirmation"] = {**meta, "cleared": original}
+            ts_print(
+                f"[final_quality_gate] UT serial confirmation cleared all "
+                f"{original} parallel-lane failure(s) — treating them as "
+                f"cross-lane environment collisions")
+            return initial
+        # The serial confirmation itself was skipped / hit a harness error
+        # without a clean verdict: fail closed, keep the blocking evidence.
+        meta["reason"] = (confirm.get("detail", "")
+                          or "serial confirmation did not run cleanly")
+        initial["serial_confirmation"] = meta
+        if not remaining:
+            initial["detail"] = (
+                f"{initial.get('detail', '')}; serial confirmation could not "
+                f"certify the tree: {meta['reason']}")
+        return initial
 
     _jobs = (("mypy", _run_mypy),
              ("mypy-tests-imports", _run_test_imports),
@@ -387,6 +504,8 @@ def run_final_quality_gate(
         "log_path": ut.get("log_path", ""),
         "venv_python": ut.get("venv_python", ""),
         "failed_nodes": ut.get("failed_nodes", []),
+        "blocking_nodes": ut.get("blocking_nodes", []),
+        "serial_confirmation": ut.get("serial_confirmation"),
         "reduced": bool(ut.get("reduced", False)),
         # Did the release-lane requirements install run, and did it work?
         # Without this the only trace of a failed pip was a bare
@@ -414,7 +533,10 @@ def run_final_quality_gate(
             "note": scope.get("note", ""),
         },
         "failed_checks": [c["name"] for c in failed],
-        "failed_ut_nodes": [n for n in (ut.get("failed_nodes") or []) if n],
+        "failed_ut_nodes": [n for n in (
+            ut.get("blocking_nodes")
+            if ut.get("blocking_nodes") is not None
+            else (ut.get("failed_nodes") or [])) if n],
         "harness_only": harness_only,
         "checks": checks,
     }

@@ -229,6 +229,19 @@ in the gate, 28 min of it per full UT pass, with every NPU idle):
   (`MAIN2MAIN_UT_LANES_PARALLEL=0` serializes them).  A timed-out shard is
   now a blocking violation — it used to append only a detail line and leave
   `violations` empty, so a hung batch read as green.
+  Parallel lanes still share the host's fixed ports and `/tmp` RPC paths
+  (disaggregated-prefill proxy examples bind 19001/19002/19080 and
+  19101/19102/19181; `test_request_lifecycle.py` uses `/tmp`): run
+  50108541407 lost its PR when a reduced round re-ran proxy-heavy nodes on
+  both lanes at once (`Address already in use`, 502/503, no PR).  The gate
+  now stays **parallel-first** (a green full pass pays nothing extra) and on
+  a parallel UT failure re-runs the union of both lanes' `blocking_nodes`
+  serially (`lanes_parallel=False`) into its own transcript
+  (`ut_gate_serial_confirm.log`), treating failures that no longer reproduce
+  as cross-lane environment collisions; reduced rounds run serially from the
+  start.  `MAIN2MAIN_UT_SERIAL_CONFIRM=0` restores the strict single-pass
+  verdict; timeout/collection-crash failures (no node granularity) are never
+  auto-cleared.
 
 The gate also runs `vllm-imports` on EVERY round (reduced included): a
 whole-tree existence scan of every `from vllm.X` import under
@@ -463,6 +476,7 @@ upstream CI stays the only test executor — the watcher runs no tests itself.
 | `MAIN2MAIN_UT_GATE` | `0` disables UT in the final quality gate (default: `1`). With `PRE_CI_STATICS=0` this means UT runs nowhere — the gate prints a warning. |
 | `MAIN2MAIN_UT_SHARDS` | Contiguous shards per UT lane (default: `1` = the pre-2026-12 single-process batch, byte-compatible). A full lane is ~29.8k tests at a uniform ~27.6 ms/test, so `4` cuts a ~28 min pass to ~7 min; raise it only after the equivalence run on one tree (`failed_nodes` must match 1-vs-N). |
 | `MAIN2MAIN_UT_LANES_PARALLEL` | `0` serializes the main and release UT batches (default: `1` — they are separate processes over separate vllm trees, so overlapping them halves the lane wall clock; the switch to flip when bisecting a concurrency-shaped failure). |
+| `MAIN2MAIN_UT_SERIAL_CONFIRM` | `0` disables the gate's serial re-confirmation of parallel-lane UT failures (default: `1` — parallel-first; on failure the union of both lanes' failed nodes is re-run with `lanes_parallel=False` and failures that disappear are recorded as cross-lane environment collisions in `serial_confirmation`; reduced rounds run serial up front; timeout/collection-crash failures are never auto-cleared). |
 | `MAIN2MAIN_UT_RELEASE_INSTALL` | How the release tree's `requirements/common.txt` is applied to the shared UT venv (default: `missing` = only distributions the venv lacks; `versions` = also reconcile version mismatches, but never a downgrade and never a shared runtime pin; `0` disables). The venv is `--system-site-packages`, so a release pin older than main's would shadow the image for BOTH lanes. |
 | `MAIN2MAIN_GATE_PARALLEL_STATICS` | `0` restores the serial `format → mypy → mypy-tests-imports → vllm-imports → ut` order in the gate (default: `1` — the four read-only checks run concurrently after `format`, so a round costs `max(mypy, ut)` instead of the sum). |
 | `MAIN2MAIN_E2E_RUNTIME_SCOPE` | `0` restores "any gate edit re-arms the wide e2e" (default: `1` — only a RUNTIME edit does; `tests/ut/**`, `docs/**`, `.github/**` and `*.md` are outside the slice, so a unit-test-only static fix keeps the e2e verdict and its memo hit). |

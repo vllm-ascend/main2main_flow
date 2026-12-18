@@ -1135,7 +1135,8 @@ def check_ut(repo: Path, vllm_path: str | Path | None = None,
              release_tag: str = "",
              known_failures: set[str] | None = None,
              node_ids: list[str] | None = None,
-             log_path: Path | str | None = None) -> dict:
+             log_path: Path | str | None = None,
+             lanes_parallel: bool | None = None) -> dict:
     """Run the CPU-UT batch, aligned with CI's single-process execution.
 
     Runs the same CPU-routed tests/ut/* files as CI's CPU runner
@@ -1181,6 +1182,17 @@ def check_ut(repo: Path, vllm_path: str | Path | None = None,
     ``log_path`` overrides where the pytest transcript lands (default
     ``<ut venv>``/ut_full.log).  The gate passes its own path so a reduced
     round never truncates the full-batch log the fix adapter may need.
+
+    ``lanes_parallel`` overrides the ``MAIN2MAIN_UT_LANES_PARALLEL`` env for
+    this call (``False`` forces the main and release batches to run one at a
+    time).  The gate uses it to serial-confirm failures the parallel lanes
+    produced: several CPU-UTs (the disaggregated-prefill proxy examples) bind
+    fixed ports or share a ``/tmp`` RPC path, so concurrent lanes can collide
+    even when the adapted tree is fine (run 50108541407 lost its PR to that
+    cross-lane collision).  The result carries ``blocking_nodes`` (the union
+    of unexempted failed node/file tokens across BOTH lanes) and
+    ``blocking_unparsed`` (timeout / collection-crash blockers with no node
+    granularity), which lets the caller re-run exactly the failures serially.
 
     Env mirrors CI: venv with --system-site-packages + numpy==1.26.4
     (from triton-ascend metadata) + PYTHONPATH=ascend:vllm.  torch_npu
@@ -1269,6 +1281,10 @@ def check_ut(repo: Path, vllm_path: str | Path | None = None,
     all_violations: list[str] = []
     baseline_violations: list[str] = []
     main_failed_nodes: list[str] = []
+    # Union of unexempted failed tokens across both lanes (the gate's serial
+    # confirmation re-runs exactly these) plus blockers without a token.
+    blocking_nodes: set[str] = set()
+    blocking_unparsed = 0
     # Exception class per node as the MAIN lane reported it this round, used
     # to decide whether a release-lane copy of the same (base-tree-known)
     # node is the same failure or a new, release-only break.
@@ -1417,9 +1433,12 @@ def check_ut(repo: Path, vllm_path: str | Path | None = None,
                      f"{len(versions)} lane(s) x {shard_count} shard(s)")
 
         # Lanes are independent processes over different vllm trees; only
-        # MAIN2MAIN_UT_LANES_PARALLEL=0 keeps them strictly serialized (the
-        # switch to flip when bisecting a concurrency-shaped failure).
-        if _ut_lanes_parallel():
+        # MAIN2MAIN_UT_LANES_PARALLEL=0 (or an explicit lanes_parallel=False
+        # from the gate's serial confirmation) keeps them strictly serialized.
+        parallel_mode = (_ut_lanes_parallel()
+                         if lanes_parallel is None else bool(lanes_parallel))
+        lanes_ran_parallel = parallel_mode and len(versions) > 1
+        if parallel_mode:
             groups = [jobs]
         else:
             groups = [[j for j in jobs if j["label"] == label]
@@ -1446,7 +1465,7 @@ def check_ut(repo: Path, vllm_path: str | Path | None = None,
         lane_summaries: dict[str, list[str]] = {}
 
         def _consume(res: dict, clean: str) -> None:
-            nonlocal all_files_clean
+            nonlocal all_files_clean, blocking_unparsed
             label = res["label"]
             name = res["run_name"]
             vllm_version = res["vllm_version"]
@@ -1456,6 +1475,7 @@ def check_ut(repo: Path, vllm_path: str | Path | None = None,
                 # the old behaviour and it let a hung shard read as clean.
                 all_files_clean = False
                 details.append(f"{label}/{name}: TIMEOUT({ut_timeout}s)")
+                blocking_unparsed += 1
                 all_violations.append(
                     f"[{label}] {name}: TIMEOUT({ut_timeout}s) — the shard "
                     f"did not finish, so its tests are unverified")
@@ -1534,10 +1554,12 @@ def check_ut(repo: Path, vllm_path: str | Path | None = None,
                         f"(MAIN2MAIN_UT_ENV_BASELINE=0 disables)")
                     continue
                 all_violations.append(v)
+                blocking_nodes.add(token)
                 run_blocking += 1
             if res["exit"] != 0 and not res["timed_out"]:
                 if not seen:
                     all_files_clean = False
+                    blocking_unparsed += 1
                     all_violations.append(
                         f"[{label}] {name}: exit={res['exit']} — "
                         f"{_unparseable_evidence(clean)}")
@@ -1629,6 +1651,9 @@ def check_ut(repo: Path, vllm_path: str | Path | None = None,
                     "log_path": str(log_path),
                     "venv_python": str(venv_python) if venv_dir else "",
                     "failed_nodes": failed_nodes,
+                    "blocking_nodes": sorted(blocking_nodes),
+                    "blocking_unparsed": blocking_unparsed,
+                    "lanes_parallel": lanes_ran_parallel,
                     "release_install": release_install,
                     "reduced": reduced}
         ts_print(f"\n[pre_ci] ut: {len(all_violations)} NEW failure(s) "
@@ -1643,6 +1668,9 @@ def check_ut(repo: Path, vllm_path: str | Path | None = None,
                 "log_path": str(log_path),
                 "venv_python": str(venv_python) if venv_dir else "",
                 "failed_nodes": failed_nodes,
+                "blocking_nodes": sorted(blocking_nodes),
+                "blocking_unparsed": blocking_unparsed,
+                "lanes_parallel": lanes_ran_parallel,
                 "release_install": release_install,
                 "reduced": reduced}
     finally:

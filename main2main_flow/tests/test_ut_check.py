@@ -1114,6 +1114,74 @@ def test_ut_lanes_parallel_switch(monkeypatch):
     assert ut_check._ut_lanes_parallel() is False
 
 
+def test_check_ut_lanes_parallel_false_runs_serially(tmp_path, monkeypatch):
+    """An explicit lanes_parallel=False overrides the env default and keeps
+    the lanes one-at-a-time (the gate's serial confirmation path)."""
+    import threading
+    import time
+
+    repo = tmp_path / "ascend"
+    repo.mkdir()
+    vllm = tmp_path / "vllm"
+    vllm.mkdir()
+    release = tmp_path / "vllm-release"
+    release.mkdir()
+    venv = tmp_path / "venv"
+    (venv / "bin").mkdir(parents=True)
+    py = venv / "bin" / "python"
+    py.write_text("")
+
+    monkeypatch.setattr(ut_check, "_collect_cpu_ut_files",
+                        lambda r: ["tests/ut/test_a.py"])
+    monkeypatch.setattr(ut_check, "_ensure_ut_venv",
+                        lambda spec: (venv, str(py)))
+    monkeypatch.setenv("MAIN2MAIN_UT_LANES_PARALLEL", "1")
+    monkeypatch.delenv("MAIN2MAIN_UT_SHARDS", raising=False)
+    lock = threading.Lock()
+    state = {"active": 0, "peak": 0}
+
+    def _fake_run(cmd, **kwargs):
+        with lock:
+            state["active"] += 1
+            state["peak"] = max(state["peak"], state["active"])
+        time.sleep(0.05)
+        with lock:
+            state["active"] -= 1
+        return SimpleNamespace(returncode=0, stdout="1 passed in 0.01s\n",
+                               stderr="")
+
+    monkeypatch.setattr(ut_check.subprocess, "run", _fake_run)
+
+    result = check_ut(repo, vllm_path=vllm, vllm_release_path=release,
+                      release_tag="0.28.0", lanes_parallel=False)
+
+    assert result["violations"] == []
+    assert state["peak"] == 1
+    assert result["lanes_parallel"] is False
+
+
+def test_check_ut_blocking_nodes_union_both_lanes(tmp_path, monkeypatch):
+    main_out = ("1 failed, 0 passed in 0.01s\n"
+                "FAILED tests/ut/test_a.py::test_b - AssertionError: boom\n")
+    release_out = ("1 failed, 0 passed in 0.01s\n"
+                   "FAILED tests/ut/test_a.py::test_c - AssertionError: bang\n")
+    repo, vllm, release, seen = _dual_lane_setup(
+        tmp_path, monkeypatch,
+        {"main": main_out, "main_rc": 1,
+         "release": release_out, "release_rc": 1})
+
+    result = check_ut(repo, vllm_path=vllm, vllm_release_path=release,
+                      release_tag="0.28.0")
+
+    # failed_nodes stays main-only (existing contract); blocking_nodes is the
+    # cross-lane union the gate's serial confirmation re-runs.
+    assert result["failed_nodes"] == ["tests/ut/test_a.py::test_b"]
+    assert result["blocking_nodes"] == [
+        "tests/ut/test_a.py::test_b", "tests/ut/test_a.py::test_c"]
+    assert result["blocking_unparsed"] == 0
+    assert result["lanes_parallel"] is False
+
+
 # --- release-lane requirements install (PR #22 hardening) -------------------
 # Run 48621545587's last gate pass blocked on three structured-output nodes
 # whose only defect was ``ModuleNotFoundError: lmformatenforcer``: the release

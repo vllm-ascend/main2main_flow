@@ -991,11 +991,12 @@ def test_gate_reduced_scope_reruns_only_failed_ut_nodes(monkeypatch,
         return {"violations": [], "detail": "mypy clean"}
 
     def fake_ut(repo_arg, vllm_arg, vllm_release_path=None, release_tag="",
-                node_ids=None, log_path=None):
+                node_ids=None, log_path=None, **kw):
         counts["ut"] += 1
         ut_calls.append({"node_ids": node_ids,
                          "log_path": str(log_path),
-                         "release": vllm_release_path})
+                         "release": vllm_release_path,
+                         "kwargs": kw})
         Path(log_path).write_text("boom\n", encoding="utf-8")
         if counts["ut"] == 1:
             return {"violations": ["[main] FAILED tests/ut/x.py::t1 - boom"],
@@ -1039,6 +1040,9 @@ def test_gate_reduced_scope_reruns_only_failed_ut_nodes(monkeypatch,
     assert result["scope"]["ut_nodes"] == ["tests/ut/x.py::t1"]
     skipped = [c["name"] for c in result["checks"] if c.get("scope_skipped")]
     assert skipped == ["mypy", "mypy-tests-imports"]
+    # A reduced UT run goes serial from the start (the target list is often
+    # exactly the port-sharing tests that collided under parallel lanes).
+    assert ut_calls[1]["kwargs"].get("lanes_parallel") is False
 
 
 def test_gate_harness_only_failure_yields_no_fix_scope(monkeypatch,
@@ -1063,4 +1067,195 @@ def test_gate_harness_only_failure_yields_no_fix_scope(monkeypatch,
         encoding="utf-8"))
     assert result["harness_only"] is True
     assert fqg.failed_scope_from(tmp_path / "gate" / "quality_gate.json") == {}
+
+
+# --- serial confirmation of parallel-lane UT failures (run 50108541407) -----
+# The main and 0.35.0 UT lanes run as separate processes on one host.  Several
+# tests bind fixed ports (disaggregated_prefill_v1 proxy examples) or share a
+# ``/tmp`` RPC path, so concurrent lanes collide and report 502/503/Address
+# already in use even when the adapted tree is fine.  The gate stays
+# parallel-first (a green pass pays nothing extra); on a parallel UT failure
+# it re-runs exactly the failed targets with the lanes serialized, and only
+# treats failures that no longer reproduce as cross-lane env collisions.
+
+
+def _ut_gate_rig(monkeypatch, tmp_path, responder):
+    repo = tmp_path / "ascend"
+    _init_repo(repo)
+    monkeypatch.delenv("MAIN2MAIN_UT_SERIAL_CONFIRM", raising=False)
+    monkeypatch.delenv("MAIN2MAIN_UT_GATE", raising=False)
+    monkeypatch.setattr(fqg, "_warm_mypy_venv", lambda needed: None)
+    monkeypatch.setattr(
+        fqg, "_check_format",
+        lambda r, **kw: {"violations": [], "detail": "clean"})
+    monkeypatch.setattr(fqg, "_check_mypy",
+                        lambda *a, **k: {"violations": [], "detail": "clean"})
+    monkeypatch.setattr(fqg, "_check_vllm_imports",
+                        lambda *a, **k: {"violations": [], "detail": "clean"})
+    monkeypatch.setattr(fqg, "gate_security_shapes",
+                        lambda r: {"violations": [], "detail": "clean"})
+    calls: list[dict] = []
+
+    def fake_ut(repo_arg, vllm_arg, vllm_release_path=None, release_tag="",
+                node_ids=None, log_path=None, **kw):
+        idx = len(calls)
+        calls.append({"node_ids": node_ids,
+                      "log_path": str(log_path),
+                      "release": vllm_release_path,
+                      "kwargs": kw})
+        Path(log_path).write_text("ut log\n", encoding="utf-8")
+        return responder(idx, str(log_path))
+
+    monkeypatch.setattr(fqg, "_check_ut", fake_ut)
+    return repo, calls
+
+
+def test_gate_serial_confirmation_clears_parallel_ut_collisions(
+        monkeypatch, tmp_path):
+    nodes = ["tests/ut/proxy/test_a.py::test_x",
+             "tests/ut/proxy/test_a.py::test_y"]
+
+    def respond(idx, log_path):
+        if idx == 0:
+            return {"violations": [f"[main] FAILED {nodes[0]} - 503",
+                                   f"[0.35.0] FAILED {nodes[1]} - 503"],
+                    "detail": "2 new UT failure(s): collision",
+                    "log_path": log_path, "venv_python": "",
+                    "failed_nodes": [nodes[0]],
+                    "blocking_nodes": list(nodes),
+                    "blocking_unparsed": 0, "lanes_parallel": True,
+                    "reduced": False}
+        return {"violations": [], "detail": "UT clean (2 targets)",
+                "log_path": log_path, "venv_python": "",
+                "failed_nodes": [], "blocking_nodes": [],
+                "blocking_unparsed": 0, "lanes_parallel": False,
+                "reduced": True}
+
+    repo, calls = _ut_gate_rig(monkeypatch, tmp_path, respond)
+    gate = tmp_path / "gate"
+    passed, errs = run_final_quality_gate(repo, tmp_path / "vllm", gate)
+
+    assert passed and errs == []
+    assert len(calls) == 2
+    # The confirmation re-runs exactly the union of both lanes' failed nodes,
+    # with the lanes serialized and its own transcript.
+    assert calls[1]["node_ids"] == nodes
+    assert calls[1]["kwargs"].get("lanes_parallel") is False
+    assert calls[1]["log_path"].endswith("ut_gate_serial_confirm.log")
+    data = json.loads((gate / "quality_gate.json").read_text(encoding="utf-8"))
+    ut = next(c for c in data["checks"] if c["name"] == "ut")
+    assert ut["passed"] is True
+    assert ut["serial_confirmation"]["performed"] is True
+    assert ut["serial_confirmation"]["cleared"] == 2
+    assert ut["serial_confirmation"]["remaining"] == 0
+    assert data["failed_ut_nodes"] == []
+
+
+def test_gate_serial_confirmation_keeps_real_failures(monkeypatch, tmp_path):
+    first = ["tests/ut/x.py::test_flaky", "tests/ut/x.py::test_real"]
+    remaining = ["tests/ut/x.py::test_real"]
+
+    def respond(idx, log_path):
+        if idx == 0:
+            return {"violations": [f"[main] FAILED {n} - boom"
+                                   for n in first],
+                    "detail": "2 new UT failure(s): boom",
+                    "log_path": log_path, "venv_python": "",
+                    "failed_nodes": list(first),
+                    "blocking_nodes": list(first),
+                    "blocking_unparsed": 0, "lanes_parallel": True,
+                    "reduced": False}
+        return {"violations": [f"[main] FAILED {remaining[0]} - boom"],
+                "detail": "1 new UT failure(s): boom",
+                "log_path": log_path, "venv_python": "",
+                "failed_nodes": list(remaining),
+                "blocking_nodes": list(remaining),
+                "blocking_unparsed": 0, "lanes_parallel": False,
+                "reduced": True}
+
+    repo, calls = _ut_gate_rig(monkeypatch, tmp_path, respond)
+    gate = tmp_path / "gate"
+    passed, errs = run_final_quality_gate(repo, tmp_path / "vllm", gate)
+
+    assert not passed
+    # The serial transcript, not the parallel one, is the blocking evidence.
+    assert any(p.endswith("ut_gate_serial_confirm.log") for p in errs)
+    assert len(calls) == 2
+    assert calls[1]["node_ids"] == first
+    data = json.loads((gate / "quality_gate.json").read_text(encoding="utf-8"))
+    assert data["failed_checks"] == ["ut"]
+    assert data["failed_ut_nodes"] == remaining
+    ut = next(c for c in data["checks"] if c["name"] == "ut")
+    assert ut["passed"] is False
+    assert ut["serial_confirmation"]["performed"] is True
+    assert ut["serial_confirmation"]["cleared"] == 1
+    assert ut["serial_confirmation"]["remaining"] == 1
+    assert ut["log_path"].endswith("ut_gate_serial_confirm.log")
+    # The next reduced round targets only the real failure, serially.
+    scope = fqg.failed_scope_from(gate / "quality_gate.json")
+    assert scope["ut_nodes"] == remaining
+
+
+def test_gate_serial_confirmation_switch_restores_strict_verdict(
+        monkeypatch, tmp_path):
+    node = "tests/ut/x.py::test_x"
+
+    def respond(idx, log_path):
+        return {"violations": [f"[main] FAILED {node} - boom"],
+                "detail": "1 new UT failure(s): boom",
+                "log_path": log_path, "venv_python": "",
+                "failed_nodes": [node], "blocking_nodes": [node],
+                "blocking_unparsed": 0, "lanes_parallel": True,
+                "reduced": False}
+
+    repo, calls = _ut_gate_rig(monkeypatch, tmp_path, respond)
+    monkeypatch.setenv("MAIN2MAIN_UT_SERIAL_CONFIRM", "0")
+    passed, _ = run_final_quality_gate(repo, tmp_path / "vllm",
+                                       tmp_path / "gate")
+    assert not passed
+    assert len(calls) == 1
+    assert "lanes_parallel" not in calls[0]["kwargs"]
+
+
+def test_gate_serial_confirmation_skipped_without_node_granularity(
+        monkeypatch, tmp_path):
+    """A timeout / collection crash has no node list to re-run serially —
+    never auto-clear it."""
+    def respond(idx, log_path):
+        return {"violations": ["[main] TIMEOUT(1200s)"],
+                "detail": "1 new UT failure(s): TIMEOUT",
+                "log_path": log_path, "venv_python": "",
+                "failed_nodes": [], "blocking_nodes": [],
+                "blocking_unparsed": 1, "lanes_parallel": True,
+                "reduced": False}
+
+    repo, calls = _ut_gate_rig(monkeypatch, tmp_path, respond)
+    passed, _ = run_final_quality_gate(repo, tmp_path / "vllm",
+                                       tmp_path / "gate")
+    assert not passed
+    assert len(calls) == 1
+    data = json.loads((tmp_path / "gate" / "quality_gate.json").read_text(
+        encoding="utf-8"))
+    ut = next(c for c in data["checks"] if c["name"] == "ut")
+    assert ut["serial_confirmation"]["performed"] is False
+    assert ut["violations"]
+
+
+def test_gate_reduced_round_runs_ut_lanes_serially(monkeypatch, tmp_path):
+    repo, calls = _ut_gate_rig(
+        monkeypatch, tmp_path,
+        lambda idx, log_path: {
+            "violations": [], "detail": "UT clean (1 target)",
+            "log_path": log_path, "venv_python": "",
+            "failed_nodes": [], "blocking_nodes": [],
+            "blocking_unparsed": 0, "lanes_parallel": False,
+            "reduced": True})
+    passed, errs = run_final_quality_gate(
+        repo, tmp_path / "vllm", tmp_path / "gate",
+        scope={"checks": ["ut"], "ut_nodes": ["tests/ut/x.py::t1"],
+               "ut_release": True, "mypy_release": False,
+               "mypy_versions": ["3.10"]})
+    assert passed and errs == []
+    assert len(calls) == 1
+    assert calls[0]["kwargs"].get("lanes_parallel") is False
 
