@@ -13,8 +13,9 @@ compatibility change.
 ## Budget
 
 At most 6 tool calls, ~4 minutes. The diff is already on disk; read it once,
-open at most 3 source files to check one guard against the release tree, then
-write the verdict. Do not re-derive the adaptation and do not run tests.
+open at most 3 source files to check one release guard and compare any
+suspected rewrite with its upstream counterpart, then write the verdict.
+Do not re-derive the adaptation and do not run tests.
 
 ## Repositories
 
@@ -58,6 +59,10 @@ write the verdict. Do not re-derive the adaptation and do not run tests.
 7. **New patch module**: a file added under `vllm_ascend/patch/**`, or a new
    registration entry for one. Extending an existing patch module with a
    guarded branch is the accepted shape.
+8. **Unnecessary restructuring**: copied or overridden upstream code
+   is reorganized beyond what the upstream change or Ascend
+   compatibility requires. Verify against the corresponding upstream
+   source and identify the avoidable change.
 
 Explicitly NOT findings (allowed shapes):
 
@@ -86,7 +91,7 @@ only; obsolete guards deleted when the tag advanced).
 ## Rules
 
 - Read-only: never edit either repository, never run tests or builds.
-- Ignore files the diff does not touch.
+- Limit review to changed files and their direct upstream counterparts.
 - One finding per distinct shape problem, with `file` and a `line` from the
   diff (`+` side).
 
