@@ -1220,12 +1220,14 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
                 return
             if not gate_passed:
                 # Format/mypy/UT could not be satisfied after the gate's fix
-                # rounds — pushing would ship known-broken code (run 174's E501).
-                # The manual review issue is created by the workflow's
-                # final-status step; do not create a PR.
-                pr_note = "final quality gate failed"
-                ts_print("[push] final quality gate failed after fix rounds, "
-                         "skipping PR creation")
+                # rounds — pushing as a normal PR would ship known-broken code
+                # (run 174's E501).  Retain the adaptation instead (static/UT:
+                # draft PR for /main2main --fix; e2e/smoke: backup branch
+                # only), never updating the baseline.  The manual review issue
+                # is created by the workflow's final-status step.
+                ts_print("[push] final quality gate failed after fix rounds — "
+                         "retaining the adaptation without a normal PR")
+                pr_url, pr_note = self._retain_gate_failure()
                 return
             pr_url = self.push_to_github()
             self._monitor_pr_ci(pr_url)
@@ -2121,6 +2123,142 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
         subprocess.run(["git", "clean", "-fd"],
                        cwd=self.state.vllm_ascend_path, capture_output=True)
 
+    @staticmethod
+    def _gate_failure_fields(gate_json: Path) -> tuple[list[str], list[str]]:
+        """Read failed check names / UT nodes from a quality_gate.json."""
+        try:
+            data = json.loads(Path(gate_json).read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError, TypeError):
+            return [], []
+        checks = [str(c) for c in (data.get("failed_checks") or []) if c]
+        nodes = [str(n) for n in (data.get("failed_ut_nodes") or []) if n]
+        return checks, nodes
+
+    def _record_gate_failure(self, kind: str, detail: str = "", *,
+                             failed_checks: list[str] | None = None,
+                             failed_ut_nodes: list[str] | None = None,
+                             error_logs: list[str] | None = None,
+                             gate_dir: Path | None = None) -> None:
+        """Record why the final gate failed and persist gate_status.json.
+
+        ``kind`` drives failure retention: ``static`` (format/mypy/UT/imports/
+        security) can keep a draft PR for ``/main2main --fix``; ``e2e`` and
+        ``smoke`` stay branch-only (red e2e does not ship a PR).
+        """
+        payload: dict = {
+            "kind": kind,
+            "detail": detail,
+            "failed_checks": list(failed_checks or []),
+            "failed_ut_nodes": list(failed_ut_nodes or []),
+        }
+        if error_logs:
+            payload["error_logs"] = [str(p) for p in error_logs]
+        self._gate_failure = payload
+        if gate_dir is not None:
+            try:
+                gate_dir = Path(gate_dir)
+                gate_dir.mkdir(parents=True, exist_ok=True)
+                (gate_dir / GATE_STATUS_FILE).write_text(
+                    json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
+                    encoding="utf-8",
+                )
+            except OSError as exc:
+                ts_print(f"[final_quality_gate] failed to write "
+                         f"{GATE_STATUS_FILE}: {exc}")
+
+    def _retain_gate_failure(self) -> tuple[str, str]:
+        """Preserve a failed-gate adaptation without updating the baseline.
+
+        Static/UT failures keep a draft PR (label ``main2main``) so the
+        ``/main2main --fix`` chain can repair and verify it; e2e / release
+        smoke failures push only a ``main2main_auto_*`` backup branch (the
+        2026-10-15 red-e2e-does-not-ship rule).  Retention is best-effort:
+        errors are reported in the note and never change the failed status.
+        """
+        base_note = "final quality gate failed"
+        failure = getattr(self, "_gate_failure", {}) or {}
+        kind = str(failure.get("kind") or "static").lower()
+        if os.getenv("PUSH_TO_GITHUB", "false").lower() != "true":
+            ts_print("[push] PUSH_TO_GITHUB is not true, skipping gate-failure "
+                     "retention.")
+            return "", base_note
+
+        github_repo = os.getenv("PR_REPO", "") or os.getenv("GITHUB_REPO", "")
+        head_fork = os.getenv("HEAD_FORK", "")
+        ascend_path = Path(self.state.vllm_ascend_path)
+        old_commit = self.state.base_commit
+        new_commit = (self.state.last_verified_commit
+                      or self.state.cur_vllm_commit
+                      or self.state.target_commit)
+        patch_path = WORKSPACE_DIR / FINAL_TARGET_PATCH_FILE
+
+        if kind == "static" and _gate_failure_pr_enabled():
+            if not github_repo:
+                ts_print("[push] GITHUB_REPO is empty, cannot create the "
+                         "gate-failure draft PR.", file=sys.stderr)
+                return "", base_note
+            labels_str = os.getenv("PR_LABELS", "main2main")
+            labels = [lbl.strip() for lbl in labels_str.split(",")
+                      if lbl.strip()]
+            ts_print("[push] static/UT gate failure — creating a draft PR "
+                     "for /main2main --fix (baseline will NOT be updated)")
+            try:
+                url = push_and_create_pr(
+                    ascend_path=ascend_path,
+                    github_repo=github_repo,
+                    patch_path=patch_path,
+                    summary_path=WORKSPACE_DIR / FINAL_SUMMARY_FILE,
+                    workspace_dir=WORKSPACE_DIR,
+                    old_commit=old_commit,
+                    new_commit=new_commit,
+                    head_fork=head_fork,
+                    draft=True,
+                    labels=labels,
+                    branch_name=os.getenv("PR_BRANCH_NAME", ""),
+                    base_ref=self.state.original_ascend_ref,
+                    update_baseline=False,
+                )
+            except Exception as exc:  # noqa: BLE001 — retention is best-effort
+                ts_print(f"[push] gate-failure draft PR failed (non-fatal): "
+                         f"{exc}")
+                return "", f"{base_note} (draft PR retention failed: {exc})"
+            if url and url != "SKIP_PUSH":
+                return url, (f"{base_note} (draft PR retained for "
+                             f"/main2main --fix; baseline untouched)")
+            ts_print("[push] gate-failure draft PR was not created — falling "
+                     "back to a backup branch")
+
+        if not _gate_failure_backup_enabled():
+            ts_print("[push] gate-failure backup disabled "
+                     "(MAIN2MAIN_GATE_FAILURE_BACKUP=0)")
+            return "", base_note
+        if not head_fork:
+            ts_print("[push] HEAD_FORK is empty, cannot push backup branch.",
+                     file=sys.stderr)
+            return "", base_note
+        if kind != "static":
+            ts_print(f"[push] {kind} gate failure — pushing a branch-only "
+                     "backup (no PR, baseline untouched)")
+        else:
+            ts_print("[push] static/UT gate failure — pushing a branch-only "
+                     "backup (no PR, baseline untouched)")
+        try:
+            branch = push_backup_branch(
+                ascend_path,
+                head_fork,
+                base_ref=self.state.original_ascend_ref,
+                patch_path=patch_path,
+                old_commit=old_commit,
+                new_commit=new_commit,
+            )
+        except Exception as exc:  # noqa: BLE001 — retention is best-effort
+            ts_print(f"[push] gate-failure backup branch failed (non-fatal): "
+                     f"{exc}")
+            return "", f"{base_note} (backup branch failed: {exc})"
+        if branch:
+            return "", f"{base_note} (backup branch {branch})"
+        return "", f"{base_note} (backup branch not pushed)"
+
     def _final_quality_gate(self) -> bool:
         """Run format + mypy on final diff; fix + re-run e2e on failure.
 
@@ -2162,6 +2300,11 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
         # Use a dedicated dir under workspace for quality_gate artifacts.
         gate_dir = WORKSPACE_DIR / "quality_gate"
         gate_dir.mkdir(parents=True, exist_ok=True)
+        self._gate_failure = {}
+        try:
+            (gate_dir / GATE_STATUS_FILE).unlink(missing_ok=True)
+        except OSError:
+            pass
 
         # Since the per-step statics were deferred (default), this gate is
         # the only mypy/CPU-UT executor in the run.  Both switches off means
@@ -2275,6 +2418,8 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
                 )
                 if not passed:
                     error_logs = new_error_logs
+                    failed_checks, failed_ut_nodes = self._gate_failure_fields(
+                        gate_dir / "quality_gate.json")
                     # Was the failed run the FULL certification pass (scope
                     # None) or a reduced re-run?  The reserved round only
                     # pays for a full-pass failure (see _full_cert_fix_rounds).
@@ -2282,6 +2427,12 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
                     if fix_rounds_left == 0 and full_cert_fix_rounds_left == 0:
                         # Verification run for the last fix — no further
                         # fix round.
+                        self._record_gate_failure(
+                            "static",
+                            "static/UT gate checks failed after all fix rounds",
+                            failed_checks=failed_checks,
+                            failed_ut_nodes=failed_ut_nodes,
+                            error_logs=error_logs, gate_dir=gate_dir)
                         break
                     if fix_rounds_left == 0 and not was_full_cert:
                         # The reduced subset already spent the shared budget;
@@ -2291,6 +2442,13 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
                                  "failing after the shared fix budget — the "
                                  "reserved round is kept for the full "
                                  "certification pass")
+                        self._record_gate_failure(
+                            "static",
+                            "reduced static/UT subset still failing after "
+                            "the shared fix budget",
+                            failed_checks=failed_checks,
+                            failed_ut_nodes=failed_ut_nodes,
+                            error_logs=error_logs, gate_dir=gate_dir)
                         break
                     next_scope = failed_scope_from(
                         gate_dir / "quality_gate.json")
@@ -2304,6 +2462,14 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
                                  "scope (harness/environment error or "
                                  "unreadable gate report) — not entering "
                                  "adapter-fix rounds")
+                        self._record_gate_failure(
+                            "static",
+                            "no actionable static/UT failure scope "
+                            "(harness/environment error or unreadable "
+                            "gate report)",
+                            failed_checks=failed_checks,
+                            failed_ut_nodes=failed_ut_nodes,
+                            error_logs=error_logs, gate_dir=gate_dir)
                         break
                     gate_fix_attempts += 1
                     budget_note = ("reserved full-certification round — "
@@ -2328,6 +2494,12 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
                             == pre_fix_sha):
                         self._record_gate_adapter_unavailable(
                             gate_dir, adapt.fatal_reason)
+                        self._record_gate_failure(
+                            "static",
+                            f"gate adapter unavailable: {adapt.fatal_reason}",
+                            failed_checks=failed_checks,
+                            failed_ut_nodes=failed_ut_nodes,
+                            error_logs=error_logs, gate_dir=gate_dir)
                         break
                     if fix_rounds_left > 0:
                         fix_rounds_left -= 1
@@ -2385,6 +2557,12 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
                     # 23-case regression e2e with same-tree flake retry and
                     # revert-on-determinism.
                     if e2e_attempts_left <= 0:
+                        self._record_gate_failure(
+                            "e2e",
+                            "legacy regression e2e exhausted its attempts",
+                            error_logs=[str(Path(gate_dir)
+                                             / "quality_gate.json")],
+                            gate_dir=gate_dir)
                         break
                     e2e_attempts_left -= 1
                     if not self._run_e2e_test_for_final_gate():
@@ -2425,6 +2603,12 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
                         # another full entry).
                         need_regression_e2e = False
                     elif e2e_attempts_left <= 0:
+                        self._record_gate_failure(
+                            "e2e",
+                            "gate e2e attempt budget exhausted",
+                            error_logs=[str(Path(gate_dir)
+                                             / GATE_E2E_RESULT_FILE)],
+                            gate_dir=gate_dir)
                         break
                     else:
                         e2e_attempts_left -= 1
@@ -2466,6 +2650,23 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
                                 f"ship a PR (2026-10-15 ruling)")
                             error_logs = (e2e.get("last_error_logs") or [
                                 str(Path(gate_dir) / GATE_E2E_RESULT_FILE)])
+                            if verdict == "static_failed":
+                                failed_checks, failed_ut_nodes = (
+                                    self._gate_failure_fields(
+                                        Path(gate_dir) / "gate-e2e-statics"
+                                        / "quality_gate.json"))
+                                self._record_gate_failure(
+                                    "static",
+                                    "statics checks failed after a gate e2e "
+                                    "fix round",
+                                    failed_checks=failed_checks,
+                                    failed_ut_nodes=failed_ut_nodes,
+                                    error_logs=error_logs, gate_dir=gate_dir)
+                            else:
+                                self._record_gate_failure(
+                                    "e2e",
+                                    f"gate e2e verdict: {verdict}",
+                                    error_logs=error_logs, gate_dir=gate_dir)
                             break
 
             # Release-tag smoke: once per tree, after the main-lane e2e is
@@ -2490,6 +2691,10 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
                         smoke_passed_sha = static_passed_sha
                     else:
                         verdict, root_files = self._classify_smoke_failure(smoke)
+                        smoke_logs = smoke["detail_files"] or [
+                            str(Path(gate_dir)
+                                / "final-quality-gate-release-smoke"
+                                / "tests" / "round-0-result.json")]
                         if verdict == "inherited":
                             # Recorded for diagnosis, and — 2026-10-15
                             # ruling — blocking: red e2e does not ship.
@@ -2500,12 +2705,19 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
                                      f"BLOCKING")
                             self._record_inherited_smoke(smoke, gate_dir,
                                                          root_files)
-                            error_logs = smoke["detail_files"] or [
-                                str(Path(gate_dir)
-                                    / "final-quality-gate-release-smoke"
-                                    / "tests" / "round-0-result.json")]
+                            error_logs = smoke_logs
+                            self._record_gate_failure(
+                                "smoke",
+                                "release smoke failure is upstream-inherited "
+                                f"({', '.join(root_files[:3])})",
+                                error_logs=error_logs, gate_dir=gate_dir)
                             break
                         elif fix_rounds_left == 0:
+                            self._record_gate_failure(
+                                "smoke",
+                                "release smoke own-diff failure after fix "
+                                "rounds",
+                                error_logs=smoke_logs, gate_dir=gate_dir)
                             break
                         else:
                             attempt_no = 6 - fix_rounds_left
@@ -2515,10 +2727,7 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
                             role = "adapter-fix"
                             ts_print(f"[final_quality_gate] opencode attempt "
                                      f"{attempt_no}, role={role}")
-                            error_logs = smoke["detail_files"] or [
-                                str(Path(gate_dir)
-                                    / "final-quality-gate-release-smoke"
-                                    / "tests" / "round-0-result.json")]
+                            error_logs = smoke_logs
                             adapt = self._gate_adapter_fix(role, error_logs,
                                                            gate_dir)
                             if (getattr(adapt, "fatal_reason", "")
@@ -2526,6 +2735,11 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
                                         ascend_path) == static_passed_sha):
                                 self._record_gate_adapter_unavailable(
                                     gate_dir, adapt.fatal_reason)
+                                self._record_gate_failure(
+                                    "smoke",
+                                    "release smoke adapter unavailable: "
+                                    f"{adapt.fatal_reason}",
+                                    error_logs=error_logs, gate_dir=gate_dir)
                                 break
                             fixes_applied = True
                             fix_rounds_left -= 1
@@ -2555,6 +2769,10 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
             return True
 
         ts_print("\n[final_quality_gate] budgets exhausted, still failing")
+        if not self._gate_failure:
+            self._record_gate_failure(
+                "static", "final quality gate failed after fix rounds",
+                gate_dir=gate_dir)
         # KEEP the adapter's last fixes in the working tree.  Reverting used
         # to discard ALL of them — but the fix loop can resolve most issues
         # (e.g. the PIN_MEMORY / maybe_calc_kv_scales test adaptations that
@@ -4486,6 +4704,24 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
         if gate_patch.exists() and gate_patch.stat().st_size > 0:
             shutil.copy2(gate_patch, WORKSPACE_DIR / FINAL_TARGET_PATCH_FILE)
             ts_print("\n[generate_final_post] Using gate-regenerated patch (with gate fixes) as final_target.patch")
+        elif self._gate_failure:
+            # A failed gate never writes gate_final_patch, but its fix rounds
+            # can leave real edits in the working tree.  The pre-gate step
+            # patch would lose them, and that patch is what gate-failure
+            # retention replays onto a draft PR / backup branch.  Capture the
+            # actual cumulative tree before the final checkout restores it.
+            ts_print("\n[generate_final_post] Final quality gate failed — "
+                     "regenerating cumulative patch from the working tree "
+                     "(includes gate fixes)")
+            subprocess.run(["git", "add", "-N", "."], cwd=str(ascend_path),
+                           capture_output=True)
+            cumulative_patch = run_git_bytes(
+                ascend_path, "diff", self.state.original_ascend_ref)
+            (WORKSPACE_DIR / FINAL_TARGET_PATCH_FILE).write_bytes(
+                cumulative_patch)
+            n_lines = cumulative_patch.count(b"\n")
+            ts_print(f"[generate_final_post] regenerated failed-gate "
+                     f"cumulative diff ({n_lines} lines)")
         elif step_patch.exists():
             # Fall back to the last step's patch — but verify it has real
             # files beyond .github/vllm-main-verified.commit.  When the final

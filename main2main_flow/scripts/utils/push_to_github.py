@@ -964,38 +964,72 @@ def push_and_create_pr(
 
 
 def push_backup_branch(ascend_path: Path, head_fork: str,
-                       branch_name: str = "", base_ref: str = "") -> str:
-    """Push the current adaptation branch as a gate-failure backup.
+                       branch_name: str = "", base_ref: str = "",
+                       patch_path: Path | None = None,
+                       old_commit: str = "", new_commit: str = "") -> str:
+    """Push the adaptation tree as a gate-failure backup branch.
 
     Used when the final gate failed on e2e / release smoke (no PR per the
     2026-10-15 ruling) or when the gate-failed draft PR is disabled.  Only
     the branch is pushed: no PR, no labels, no old-PR cleanup, and no
     baseline ref update.  Returns the pushed branch name, or "" when it
     could not be pushed.
+
+    When *patch_path* is given and HEAD is still at *base_ref* (the flow's
+    ``generate_final_post`` restored the checkout before retention runs), a
+    fresh ``main2main_auto_*`` branch is created from HEAD and the cumulative
+    patch is applied — the patch is the surviving copy of the failed tree,
+    including uncommitted gate fixes.  When HEAD already carries the
+    adaptation (``MAIN2MAIN_KEEP_BRANCH=true``), uncommitted gate fixes are
+    folded into the branch commit instead.
     """
     if not head_fork:
         ts_print("[push] HEAD_FORK is empty, cannot push backup branch.",
                  file=sys.stderr)
         return ""
+    branch = branch_name or (
+        f"main2main_auto_{datetime.now().strftime('%Y-%m-%d_%H-%M')}")
     current = run_git(ascend_path, "branch", "--show-current").strip()
-    if current and current not in ("main", "master"):
-        branch = current
-    else:
-        branch = branch_name or (
-            f"main2main_auto_{datetime.now().strftime('%Y-%m-%d_%H-%M')}")
+    patch_file = patch_path.resolve() if patch_path else None
+    has_patch = bool(patch_file and patch_file.exists()
+                     and patch_file.stat().st_size > 0)
+
+    apply_patch = False
+    if has_patch:
+        if base_ref:
+            ahead = subprocess.run(
+                ["git", "rev-list", "--count", f"{base_ref}..HEAD"],
+                cwd=str(ascend_path), capture_output=True, text=True,
+            )
+            try:
+                count = (int(ahead.stdout.strip() or "0")
+                         if ahead.returncode == 0 else 1)
+            except ValueError:
+                count = 1
+            apply_patch = count == 0
+        else:
+            apply_patch = True
+
+    if current != branch:
+        # Never push the checked-out baseline branch itself: a backup must be
+        # a fresh branch so the baseline ref cannot be overwritten.
         run_git(ascend_path, "checkout", "-b", branch)
         ts_print(f"[push] Created backup branch '{branch}'.")
+    if apply_patch:
+        ts_print(f"[push] Applying cumulative patch to backup branch: "
+                 f"{patch_file}")
+        run_git(ascend_path, "apply", str(patch_file))
 
-    # Gate fixes are uncommitted working-tree edits (the steps were already
-    # squashed by generate_final_post).  Fold them into the branch commit so
-    # the backup matches the tree the gate actually evaluated.
+    # Gate fixes are uncommitted working-tree edits (or already included via
+    # the replayed patch).  Fold them into the branch commit so the backup
+    # matches the tree the gate actually evaluated.
     ci_config_guard.strip(ascend_path, "gate-failure backup")
     run_git(ascend_path, "add", "-A")
     cached = subprocess.run(
         ["git", "diff", "--cached", "--stat"], cwd=str(ascend_path),
         capture_output=True, text=True,
     ).stdout.strip()
-    if cached:
+    if cached or apply_patch:
         count = 0
         if base_ref:
             r = subprocess.run(
@@ -1006,13 +1040,13 @@ def push_backup_branch(ascend_path: Path, head_fork: str,
                 count = int(r.stdout.strip() or "0")
             except ValueError:
                 count = 0
-        if count > 0:
+        if count > 0 and not apply_patch:
             run_git(ascend_path, "commit", "--amend", "--no-edit")
             ts_print("[push] Amended backup branch commit with gate fixes.")
         else:
             ts = datetime.now().strftime("%Y%m%d-%H%M%S")
             run_git(ascend_path, "commit", "-s", "-m",
-                    _build_commit_msg("", "", ts))
+                    _build_commit_msg(old_commit, new_commit, ts))
             ts_print("[push] Committed gate fixes onto backup branch.")
 
     _push_branch_to_fork(ascend_path, branch, head_fork, base_ref=base_ref)

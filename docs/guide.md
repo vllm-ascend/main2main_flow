@@ -132,6 +132,8 @@ SKIP_AI_ANALYSIS=true kickoff \
 | `MAIN2MAIN_RUN_TESTS_REMOTE` | 在远程主机上执行 e2e（`user@host` 或 `env`） | — |
 | `MAIN2MAIN_REMOTE_HOST`、`MAIN2MAIN_REMOTE_CONTAINER` | SSH 主机和容器名，远程 e2e 用 | — |
 | `MAIN2MAIN_UT_GATE` | 设为 `0` 跳过质量门禁中的 UT 检查（仅 format + mypy） | `1` |
+| `MAIN2MAIN_GATE_FAILURE_PR` | 设为 `0` 时，static/UT 门禁失败不创建 draft PR（改为仅推送备份分支） | `1` |
+| `MAIN2MAIN_GATE_FAILURE_BACKUP` | 设为 `0` 时，门禁失败不推送 `main2main_auto_*` 备份分支 | `1` |
 | `MAIN2MAIN_PRE_CI_STATICS` | 设为 `1` 恢复每步 pre-CI 的 mypy + CPU-UT（默认 `0`：推迟到最终质量门禁，pre-CI 记为 `skipped`/`deferred`） | `0` |
 | `MAIN2MAIN_GATE_CONFIRM_FULL` | 设为 `0` 跳过"减量修复轮转绿后必须全量确认"的全量轮（跳过即接受未重跑项未验证） | `1` |
 | `MAIN2MAIN_RELEASE_GATE` | 设为 `0` 跳过所有 release-lane 校验（pre-CI/gate 不使用 release worktree；worktree 本身仍会构建） | `1` |
@@ -418,7 +420,12 @@ push 之前把本 run 的适配经验沉淀回 vllm-report 的 lessons（clone �
 
 ### Step 5 — `push_to_github`
 
-仅在 `PUSH_TO_GITHUB=true`、至少有 1 步成功、且 final quality gate 通过时执行（0 步完成或 gate 失败时 `flow.run` 直接跳过 push，由 workflow 创建 manual review issue）。否则打印提示后跳过。
+仅在 `PUSH_TO_GITHUB=true` 且至少有 1 步成功时执行（0 步完成时 `flow.run` 跳过 push，由 workflow 创建 manual review issue）。若 final quality gate 失败，不创建普通 PR 也不更新 `main2main_baseline`，而是按 `quality_gate/gate_status.json` 的 `kind` 保留适配成果：
+
+- `static`（format/mypy/UT/imports/security，以及 gate-e2e `static_failed` 判定）：创建带 `main2main` label 的 **draft PR**（`update_baseline=False`），供 `/main2main --fix` 修复验证；`MAIN2MAIN_GATE_FAILURE_PR=0` 退回 branch-only 备份。
+- `e2e` / `smoke`：只推送 `main2main_auto_<timestamp>` **备份分支**（`push_backup_branch` 将 `final_target.patch` 重放到已恢复的基线；不发 PR——2026-10-15 “红 e2e 不发 PR” 规则）；`MAIN2MAIN_GATE_FAILURE_BACKUP=0` 关闭备份。
+
+`final_status` 仍为 `failed`。`generate_final_post` 在 gate 失败时会先把包含未提交 gate 修复的累计工作树 diff 写入 `final_target.patch`，再恢复 `original_ascend_ref`。
 
 **执行流程**：
 

@@ -157,6 +157,26 @@ with `VLLM_VERSION=<tag>` (release-lane failures matching
 `release_ut_baseline.json` never block); a reduced round only re-runs the
 release batch when the release lane produced the failure.
 `MAIN2MAIN_UT_GATE=0` disables UT in the gate.
+
+**Gate-failure retention** (run 50227678329: 3/3 steps adapted, gate UT
+port-collision failures exhausted 5 fix rounds and the run returned before
+push, losing 130 commits): every failed gate records
+`quality_gate/gate_status.json` (`kind`: `static` / `e2e` / `smoke`, detail,
+failed checks/UT nodes, error logs).  Instead of returning with no PR:
+- `static` failure (format/mypy/UT/imports/security, including a gate-e2e
+  `static_failed` verdict) creates a **draft PR** via
+  `push_and_create_pr(..., draft=True, update_baseline=False)` with the usual
+  `main2main` labels so `/main2main --fix` can repair and verify it;
+- `e2e` and `smoke` failures push only a `main2main_auto_<timestamp>` **backup
+  branch** (`push_backup_branch` replays the cumulative
+  `final_target.patch` onto the restored baseline — no PR, per the 2026-10-15
+  red-e2e-does-not-ship rule);
+- no path updates `main2main_baseline`; `final_status` stays failed.
+`generate_final_post` captures the cumulative working-tree diff (including
+uncommitted gate fixes) into `final_target.patch` on a failed gate before its
+final checkout restores the baseline.  Switches:
+`MAIN2MAIN_GATE_FAILURE_PR=0` falls back to branch-only backup,
+`MAIN2MAIN_GATE_FAILURE_BACKUP=0` disables branch preservation.
 The release batch grades the release tree against the SAME venv the main
 batch uses, so a dependency only the release tree declares reads as a
 `ModuleNotFoundError` and burns fix rounds on an environment defect (run
@@ -474,6 +494,8 @@ upstream CI stays the only test executor — the watcher runs no tests itself.
 | `PR_DRAFT` | Create draft PR (default: `true`). |
 | `MAIN2MAIN_PRE_CI_STATICS` | `1` restores per-step mypy + CPU-UT (default: `0` — deferred to the final quality gate, recorded as `skipped`/`deferred`). |
 | `MAIN2MAIN_UT_GATE` | `0` disables UT in the final quality gate (default: `1`). With `PRE_CI_STATICS=0` this means UT runs nowhere — the gate prints a warning. |
+| `MAIN2MAIN_GATE_FAILURE_PR` | `0` turns a static/UT gate failure's draft PR (for `/main2main --fix`) into a branch-only backup (default: `1`; the PR never updates `main2main_baseline`). |
+| `MAIN2MAIN_GATE_FAILURE_BACKUP` | `0` disables pushing the `main2main_auto_*` backup branch on a gate failure (default: `1`; e2e/release-smoke failures always use this branch-only path). |
 | `MAIN2MAIN_UT_SHARDS` | Contiguous shards per UT lane (default: `1` = the pre-2026-12 single-process batch, byte-compatible). A full lane is ~29.8k tests at a uniform ~27.6 ms/test, so `4` cuts a ~28 min pass to ~7 min; raise it only after the equivalence run on one tree (`failed_nodes` must match 1-vs-N). |
 | `MAIN2MAIN_UT_LANES_PARALLEL` | `0` serializes the main and release UT batches (default: `1` — they are separate processes over separate vllm trees, so overlapping them halves the lane wall clock; the switch to flip when bisecting a concurrency-shaped failure). |
 | `MAIN2MAIN_UT_SERIAL_CONFIRM` | `0` disables the gate's serial re-confirmation of parallel-lane UT failures (default: `1` — parallel-first; on failure the union of both lanes' failed nodes is re-run with `lanes_parallel=False` and failures that disappear are recorded as cross-lane environment collisions in `serial_confirmation`; reduced rounds run serial up front; timeout/collection-crash failures are never auto-cleared). |
