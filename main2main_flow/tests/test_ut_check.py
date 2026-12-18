@@ -4,6 +4,8 @@ blind because the venv was destroyed and stdout never persisted)."""
 from __future__ import annotations
 
 import json
+import os
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -157,15 +159,13 @@ def test_check_ut_persists_full_log_and_returns_keys(tmp_path, monkeypatch):
                         lambda repo: ["tests/ut/test_a.py"])
     monkeypatch.setattr(ut_check, "_ensure_ut_venv",
                         lambda spec: (venv, str(py)))
-    ok = SimpleNamespace(returncode=0, stdout="1 passed in 0.01s\n",
-                         stderr="")
     seen_cmds = []
 
-    def _fake_run(cmd, **kwargs):
+    def _fake_process(cmd, **kwargs):
         seen_cmds.append((cmd, kwargs))
-        return ok
+        return 0, False, "1 passed in 0.01s\n"
 
-    monkeypatch.setattr(ut_check.subprocess, "run", _fake_run)
+    monkeypatch.setattr(ut_check, "_run_batch_process", _fake_process)
 
     result = check_ut(repo, vllm_path=vllm)
     assert result["violations"] == []
@@ -188,9 +188,9 @@ def test_check_ut_venv_python_empty_on_system_fallback(tmp_path, monkeypatch):
     monkeypatch.setattr(ut_check, "_collect_cpu_ut_files",
                         lambda repo: ["tests/ut/test_a.py"])
     monkeypatch.setattr(ut_check, "_ensure_ut_venv", lambda spec: (None, ""))
-    ok = SimpleNamespace(returncode=0, stdout="1 passed in 0.01s\n",
-                         stderr="")
-    monkeypatch.setattr(ut_check.subprocess, "run", lambda *a, **k: ok)
+    monkeypatch.setattr(
+        ut_check, "_run_batch_process",
+        lambda cmd, **k: (0, False, "1 passed in 0.01s\n"))
     result = check_ut(repo, vllm_path=vllm)
     assert result["log_path"]  # still persisted (workspace dir)
     assert result["venv_python"] == ""
@@ -225,17 +225,16 @@ def _dual_lane_setup(tmp_path: Path, monkeypatch, outs_by_lane: dict):
     monkeypatch.setenv("MAIN2MAIN_UT_LANES_PARALLEL", "0")
     seen: list[tuple[list, dict]] = []
 
-    def _fake_run(cmd, **kwargs):
+    def _fake_process(cmd, **kwargs):
         seen.append((cmd, kwargs))
         env = kwargs.get("env", {})
         is_release = bool(env.get("VLLM_VERSION"))
         out = outs_by_lane["release"] if is_release else outs_by_lane["main"]
         rc_key = "release_rc" if is_release else "main_rc"
         default_rc = 0 if out.endswith("passed in 0.01s\n") else 1
-        return SimpleNamespace(returncode=outs_by_lane.get(rc_key, default_rc),
-                               stdout=out, stderr="")
+        return outs_by_lane.get(rc_key, default_rc), False, out
 
-    monkeypatch.setattr(ut_check.subprocess, "run", _fake_run)
+    monkeypatch.setattr(ut_check, "_run_batch_process", _fake_process)
     return repo, vllm, release, seen
 
 
@@ -615,14 +614,15 @@ def test_compute_base_ut_baseline_writes_and_exempts(tmp_path, monkeypatch):
                         lambda spec: (venv, str(py)))
 
     head = SimpleNamespace(returncode=0, stdout="abc123def456\n", stderr="")
-    batch = SimpleNamespace(returncode=1, stdout=_MAIN_FAIL_OUT, stderr="")
 
-    def _fake_run(cmd, **kwargs):
-        if cmd[0] == "git":
-            return head
-        return batch
+    def _fake_git(cmd, **kwargs):
+        assert cmd[0] == "git"
+        return head
 
-    monkeypatch.setattr(ut_check.subprocess, "run", _fake_run)
+    monkeypatch.setattr(ut_check.subprocess, "run", _fake_git)
+    monkeypatch.setattr(
+        ut_check, "_run_batch_process",
+        lambda cmd, **k: (1, False, _MAIN_FAIL_OUT))
 
     record = compute_base_ut_baseline(repo, vllm)
     assert record["excluded"] == ["tests/ut/test_a.py::test_b"]
@@ -842,15 +842,13 @@ def test_check_ut_uses_venv_pytest_script(tmp_path, monkeypatch):
                         lambda repo: ["tests/ut/test_a.py"])
     monkeypatch.setattr(ut_check, "_ensure_ut_venv",
                         lambda spec: (venv, str(py)))
-    ok = SimpleNamespace(returncode=0, stdout="1 passed in 0.01s\n",
-                         stderr="")
     seen_cmds = []
 
-    def _fake_run(cmd, **kwargs):
+    def _fake_process(cmd, **kwargs):
         seen_cmds.append((cmd, kwargs))
-        return ok
+        return 0, False, "1 passed in 0.01s\n"
 
-    monkeypatch.setattr(ut_check.subprocess, "run", _fake_run)
+    monkeypatch.setattr(ut_check, "_run_batch_process", _fake_process)
 
     result = check_ut(repo, vllm_path=vllm)
 
@@ -938,19 +936,18 @@ def _shard_setup(tmp_path, monkeypatch, files, per_file,
 
     seen: list[dict] = []
 
-    def _fake_run(cmd, **kwargs):
+    def _fake_process(cmd, **kwargs):
         targets = [c for c in cmd if c.endswith(".py")]
         if timeout_files and any(t in timeout_files for t in targets):
-            raise ut_check.subprocess.TimeoutExpired(cmd, kwargs.get("timeout"),
-                                                     output="partial\n")
+            return -9, True, "partial\n"
         seen.append({"targets": targets, "cmd": cmd,
                      "timeout": kwargs.get("timeout"),
                      "env": kwargs.get("env", {})})
         out = "".join(per_file.get(t, "") for t in targets)
         rc = 1 if any((rc_by_file or {}).get(t) for t in targets) else 0
-        return SimpleNamespace(returncode=rc, stdout=out, stderr="")
+        return rc, False, out
 
-    monkeypatch.setattr(ut_check.subprocess, "run", _fake_run)
+    monkeypatch.setattr(ut_check, "_run_batch_process", _fake_process)
     return repo, vllm, venv, seen
 
 
@@ -992,18 +989,15 @@ def test_check_ut_shard_provenance_is_per_shard(tmp_path, monkeypatch):
         tmp_path, monkeypatch, files,
         {f: "1 passed in 0.01s\n" for f in files}, shards=2)
     # Shard 2 (c, d) prints a failure line for shard 1's file.
-    def _fake_run(cmd, **kwargs):
+    def _fake_process(cmd, **kwargs):
         targets = [c for c in cmd if c.endswith(".py")]
         seen.append({"targets": targets})
         if "tests/ut/test_c.py" in targets:
-            return SimpleNamespace(
-                returncode=0,
-                stdout=("1 passed in 0.01s\n"
-                        "FAILED tests/ut/test_a.py::test_a - teardown log\n"),
-                stderr="")
-        return SimpleNamespace(returncode=0, stdout="1 passed in 0.01s\n",
-                               stderr="")
-    monkeypatch.setattr(ut_check.subprocess, "run", _fake_run)
+            return (0, False,
+                    "1 passed in 0.01s\n"
+                    "FAILED tests/ut/test_a.py::test_a - teardown log\n")
+        return 0, False, "1 passed in 0.01s\n"
+    monkeypatch.setattr(ut_check, "_run_batch_process", _fake_process)
 
     result = check_ut(repo, vllm_path=vllm)
 
@@ -1092,12 +1086,11 @@ def test_check_ut_lanes_run_concurrently(tmp_path, monkeypatch):
     monkeypatch.delenv("MAIN2MAIN_UT_SHARDS", raising=False)
     barrier = threading.Barrier(2)
 
-    def _fake_run(cmd, **kwargs):
+    def _fake_process(cmd, **kwargs):
         barrier.wait(timeout=5)
-        return SimpleNamespace(returncode=0, stdout="1 passed in 0.01s\n",
-                               stderr="")
+        return 0, False, "1 passed in 0.01s\n"
 
-    monkeypatch.setattr(ut_check.subprocess, "run", _fake_run)
+    monkeypatch.setattr(ut_check, "_run_batch_process", _fake_process)
 
     result = check_ut(repo, vllm_path=vllm, vllm_release_path=release,
                       release_tag="0.28.0")
@@ -1140,17 +1133,16 @@ def test_check_ut_lanes_parallel_false_runs_serially(tmp_path, monkeypatch):
     lock = threading.Lock()
     state = {"active": 0, "peak": 0}
 
-    def _fake_run(cmd, **kwargs):
+    def _fake_process(cmd, **kwargs):
         with lock:
             state["active"] += 1
             state["peak"] = max(state["peak"], state["active"])
         time.sleep(0.05)
         with lock:
             state["active"] -= 1
-        return SimpleNamespace(returncode=0, stdout="1 passed in 0.01s\n",
-                               stderr="")
+        return 0, False, "1 passed in 0.01s\n"
 
-    monkeypatch.setattr(ut_check.subprocess, "run", _fake_run)
+    monkeypatch.setattr(ut_check, "_run_batch_process", _fake_process)
 
     result = check_ut(repo, vllm_path=vllm, vllm_release_path=release,
                       release_tag="0.28.0", lanes_parallel=False)
@@ -1517,3 +1509,140 @@ def test_check_ut_env_baseline_exempts_release_lane(tmp_path, monkeypatch):
                       release_tag="v0.34.0")
     assert result["violations"] == []
     assert "baseline-matched" in result["detail"]
+
+
+# --- fixed-port orphan cleanup (run 50227678329) ---------------------------
+# The main lane left a uvicorn/proxy worker bound to 127.0.0.1:19181; the
+# release lane's 8 layerwise-proxy setups then died with Address already in
+# use in both the serial confirmation and the reduced round.  The flow-side
+# guards are (1) each pytest batch runs in its own process session and its
+# group is killed on every exit path, and (2) the coordinator sweeps the
+# fixed proxy ports between lane groups.
+
+def test_in_use_ports_from_text():
+    log = ("ERROR: [Errno 98] Address already in use\n"
+           "http://127.0.0.1:19181/healthcheck\n")
+    assert ut_check._in_use_ports_from_text(log) == {19181}
+    assert ut_check._in_use_ports_from_text("1 passed in 0.01s\n") == set()
+
+
+def test_ut_fixed_ports_env_adds_and_disables(monkeypatch):
+    monkeypatch.delenv("MAIN2MAIN_UT_FIXED_PORTS", raising=False)
+    assert ut_check._ut_fixed_ports() == list(ut_check._UT_FIXED_PORTS)
+    monkeypatch.setenv("MAIN2MAIN_UT_FIXED_PORTS", "19201, 19202")
+    assert 19201 in ut_check._ut_fixed_ports()
+    assert 19202 in ut_check._ut_fixed_ports()
+    assert 19181 in ut_check._ut_fixed_ports()
+    monkeypatch.setenv("MAIN2MAIN_UT_FIXED_PORTS", "0")
+    assert ut_check._ut_fixed_ports() == []
+
+
+def test_port_cleanup_kills_matching_owner_and_skips_protected(monkeypatch):
+    """The coordinator cleanup only kills matching proxy owners."""
+    monkeypatch.setattr(ut_check, "_ut_port_cleanup_enabled", lambda: True)
+    monkeypatch.setattr(ut_check, "_port_cleanup_supported", lambda: True)
+    monkeypatch.setattr(ut_check, "_listening_inodes_for_ports",
+                        lambda ports: {"101": 19181, "102": 19181})
+    monkeypatch.setattr(ut_check, "_pids_holding_inodes",
+                        lambda inodes: {111: {19181}, 222: {19181}})
+    monkeypatch.setattr(ut_check, "_ancestor_pids", lambda: {111})
+    monkeypatch.setattr(ut_check, "_ut_port_owner_cmdline",
+                        lambda pid, repo: (True, f"python -m uvicorn {pid}"))
+    killed = []
+    monkeypatch.setattr(ut_check, "_terminate_ut_port_owner",
+                        lambda pid: killed.append(pid) or "terminated")
+    monkeypatch.setattr(ut_check, "_port_released", lambda port: True)
+
+    records = ut_check._free_fixed_ut_ports(repo=Path("."), phase="after-main")
+
+    assert killed == [222]
+    assert any(r["pid"] == 111 and r["action"] == "skipped-protected"
+               for r in records)
+    assert any(r["pid"] == 222 and r["action"] == "terminated"
+               for r in records)
+
+
+def test_port_cleanup_leaves_unrecognized_process(monkeypatch):
+    monkeypatch.setattr(ut_check, "_ut_port_cleanup_enabled", lambda: True)
+    monkeypatch.setattr(ut_check, "_port_cleanup_supported", lambda: True)
+    monkeypatch.setattr(ut_check, "_listening_inodes_for_ports",
+                        lambda ports: {"101": 19181})
+    monkeypatch.setattr(ut_check, "_pids_holding_inodes",
+                        lambda inodes: {333: {19181}})
+    monkeypatch.setattr(ut_check, "_ancestor_pids", lambda: set())
+    monkeypatch.setattr(ut_check, "_ut_port_owner_cmdline",
+                        lambda pid, repo: (False, "other-daemon --serve"))
+    killed = []
+    monkeypatch.setattr(ut_check, "_terminate_ut_port_owner",
+                        lambda pid: killed.append(pid) or "terminated")
+
+    records = ut_check._free_fixed_ut_ports(repo=None, phase="after-main")
+
+    assert killed == []
+    assert records[0]["action"] == "skipped-unrecognized"
+
+
+def test_port_cleanup_skips_when_disabled_or_unsupported(monkeypatch):
+    monkeypatch.setattr(ut_check, "_ut_port_cleanup_enabled", lambda: False)
+    assert ut_check._free_fixed_ut_ports() == []
+    monkeypatch.setattr(ut_check, "_ut_port_cleanup_enabled", lambda: True)
+    monkeypatch.setattr(ut_check, "_port_cleanup_supported", lambda: False)
+    assert ut_check._free_fixed_ut_ports() == []
+
+
+def test_check_ut_cleans_leaked_ports_between_serial_lanes(
+        tmp_path, monkeypatch):
+    main_out = ("1 passed in 0.01s\n"
+                "ERROR: [Errno 98] Address already in use "
+                "http://127.0.0.1:19222/health\n")
+    repo, vllm, release, _seen = _dual_lane_setup(
+        tmp_path, monkeypatch,
+        {"main": main_out, "main_rc": 0,
+         "release": "1 passed in 0.01s\n"})
+    monkeypatch.setattr(ut_check, "_ut_port_cleanup_enabled", lambda: True)
+    monkeypatch.setattr(ut_check, "_port_cleanup_supported", lambda: True)
+    calls = []
+
+    def _fake_free(repo=None, extra_ports=None, phase=""):
+        calls.append((phase, sorted(extra_ports or [])))
+        if phase == "after-main":
+            return [{"phase": phase, "port": [19181], "pid": 42,
+                     "cmdline": "python -m uvicorn", "action": "terminated"}]
+        return []
+
+    monkeypatch.setattr(ut_check, "_free_fixed_ut_ports", _fake_free)
+
+    result = check_ut(repo, vllm_path=vllm, vllm_release_path=release,
+                      release_tag="v0.35.0")
+
+    assert result["violations"] == []
+    # Fan-out pre-sweep, between the serialized lanes, and after the last
+    # lane so the orphan cannot leak into the next gate round.
+    assert [phase for phase, _ in calls] == [
+        "before-fanout", "after-main", "after-0.35.0"]
+    # The address-in-use port from main's log is added to the sweep even
+    # though it is not in the built-in fixed list.
+    assert calls[1] == ("after-main", [19222])
+    assert "cleared 1 leftover proxy process(es) on port(s) 19181" \
+        in result["detail"]
+    assert result["port_cleanup"][0]["pid"] == 42
+
+
+def test_run_batch_process_captures_output_and_timeout(tmp_path):
+    out_p = tmp_path / "out.txt"
+    err_p = tmp_path / "err.txt"
+    code, timed_out, out = ut_check._run_batch_process(
+        [sys.executable, "-c",
+         "import sys; print('hello'); print('err', file=sys.stderr)"],
+        cwd=str(tmp_path), env=dict(os.environ), timeout=15,
+        out_path=out_p, err_path=err_p)
+    assert code == 0
+    assert timed_out is False
+    assert "hello" in out and "err" in out
+
+    code, timed_out, _out = ut_check._run_batch_process(
+        [sys.executable, "-c", "import time; time.sleep(30)"],
+        cwd=str(tmp_path), env=dict(os.environ), timeout=1.0,
+        out_path=out_p, err_path=err_p)
+    assert timed_out is True
+    assert code != 0

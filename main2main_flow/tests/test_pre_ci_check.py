@@ -1151,6 +1151,38 @@ def test_gate_serial_confirmation_clears_parallel_ut_collisions(
     assert data["failed_ut_nodes"] == []
 
 
+def test_gate_serial_confirmation_carries_port_cleanup(monkeypatch, tmp_path):
+    node = "tests/ut/proxy/test_a.py::test_x"
+    initial_cleanup = [{"phase": "after-parallel", "port": [19181],
+                        "pid": 7, "cmdline": "uvicorn", "action": "terminated"}]
+    serial_cleanup = [{"phase": "before-serial-confirm", "port": [19181],
+                       "pid": 8, "cmdline": "uvicorn", "action": "killed"}]
+
+    def respond(idx, log_path):
+        if idx == 0:
+            return {"violations": [f"[0.35.0] FAILED {node} - boom"],
+                    "detail": "1 new UT failure(s): boom",
+                    "log_path": log_path, "venv_python": "",
+                    "failed_nodes": [node], "blocking_nodes": [node],
+                    "blocking_unparsed": 0, "lanes_parallel": True,
+                    "port_cleanup": initial_cleanup, "reduced": False}
+        return {"violations": [], "detail": "UT clean (1 target)",
+                "log_path": log_path, "venv_python": "",
+                "failed_nodes": [], "blocking_nodes": [],
+                "blocking_unparsed": 0, "lanes_parallel": False,
+                "port_cleanup": serial_cleanup, "reduced": True}
+
+    repo, calls = _ut_gate_rig(monkeypatch, tmp_path, respond)
+    gate = tmp_path / "gate"
+    passed, errs = run_final_quality_gate(repo, tmp_path / "vllm", gate)
+
+    assert passed and errs == []
+    data = json.loads((gate / "quality_gate.json").read_text(encoding="utf-8"))
+    ut = next(c for c in data["checks"] if c["name"] == "ut")
+    assert ut["port_cleanup"] == initial_cleanup + serial_cleanup
+    assert ut["serial_confirmation"]["port_cleanup"] == serial_cleanup
+
+
 def test_gate_serial_confirmation_keeps_real_failures(monkeypatch, tmp_path):
     first = ["tests/ut/x.py::test_flaky", "tests/ut/x.py::test_real"]
     remaining = ["tests/ut/x.py::test_real"]

@@ -45,7 +45,11 @@ from main2main_flow.scripts.utils.pre_ci_check import (
     _full_import_scan_enabled,
 )
 from main2main_flow.scripts.utils.security_shapes import gate_security_shapes
-from main2main_flow.scripts.utils.ut_check import _triton_numpy_spec
+from main2main_flow.scripts.utils.ut_check import (
+    _free_fixed_ut_ports,
+    _in_use_ports_from_text,
+    _triton_numpy_spec,
+)
 from main2main_flow.scripts.utils.utils import (
     PRE_CI_FORMAT_AUTOFIX_FILE,
     exclude_generated_artifacts,
@@ -351,6 +355,21 @@ def run_final_quality_gate(
         # run the lanes one at a time from the start (no parallel + confirm
         # double pass).  A full round stays parallel-first so a green pass
         # pays no extra time.
+        # Sweep fixed proxy ports named by any previous round's transcript
+        # before running: check_ut cleans its built-in list before fan-out,
+        # this adds ports a future test chose dynamically.
+        prior_ports: set[int] = set()
+        for _name in (_UT_FULL_LOG, _UT_REDUCED_LOG, _UT_SERIAL_CONFIRM_LOG):
+            try:
+                prior_ports |= _in_use_ports_from_text(
+                    (log_dir / _name).read_text(
+                        encoding="utf-8", errors="replace"))
+            except OSError:
+                continue
+        pre_cleanup: list[dict] = []
+        if prior_ports:
+            pre_cleanup = _free_fixed_ut_ports(
+                repo=repo, extra_ports=prior_ports, phase="gate-pre-ut")
         initial_kw: dict = {}
         if confirm_on and ut_nodes:
             initial_kw["lanes_parallel"] = False
@@ -362,6 +381,9 @@ def run_final_quality_gate(
             log_path=ut_log,
             **initial_kw,
         )
+        if pre_cleanup and isinstance(initial, dict):
+            initial["port_cleanup"] = (
+                pre_cleanup + list(initial.get("port_cleanup") or []))
         if (not confirm_on or not initial.get("violations")
                 or initial.get("skipped")
                 or not initial.get("lanes_parallel")):
@@ -375,10 +397,29 @@ def run_final_quality_gate(
                 "performed": False,
                 "reason": "parallel UT failures lack node granularity",
                 "log_path": "",
+                "port_cleanup": [],
             }
             return initial
 
         original = len(initial.get("violations") or [])
+        # A port that collided in the parallel round may still be held by the
+        # orphan that caused it; sweep the ports this round's transcript
+        # names before the serial confirmation starts.
+        confirm_ports: set[int] = set()
+        for path_str in {str(ut_log), str(initial.get("log_path") or "")}:
+            if not path_str:
+                continue
+            try:
+                confirm_ports |= _in_use_ports_from_text(
+                    Path(path_str).read_text(
+                        encoding="utf-8", errors="replace"))
+            except OSError:
+                continue
+        pre_serial_cleanup: list[dict] = []
+        if confirm_ports:
+            pre_serial_cleanup = _free_fixed_ut_ports(
+                repo=repo, extra_ports=confirm_ports,
+                phase="before-serial-confirm")
         ts_print(
             f"[final_quality_gate] UT parallel-lane failure(s): {original} — "
             f"re-running {len(nodes)} failed target(s) with lanes serialized "
@@ -392,6 +433,9 @@ def run_final_quality_gate(
             log_path=serial_log,
             lanes_parallel=False,
         )
+        if pre_serial_cleanup and isinstance(confirm, dict):
+            confirm["port_cleanup"] = (
+                pre_serial_cleanup + list(confirm.get("port_cleanup") or []))
         remaining = len(confirm.get("violations") or [])
         meta = {
             "performed": True,
@@ -402,6 +446,7 @@ def run_final_quality_gate(
             "parallel_log_path": initial.get("log_path", ""),
             "harness_error": bool(confirm.get("harness_error")),
             "skipped": bool(confirm.get("skipped")),
+            "port_cleanup": confirm.get("port_cleanup") or [],
         }
         if remaining and not confirm.get("skipped"):
             # The serial run is authoritative: nodes that still fail are
@@ -429,6 +474,9 @@ def run_final_quality_gate(
                 f"{initial.get('detail', '')}; {original} parallel-lane UT "
                 f"failure(s) cleared by serial lane confirmation "
                 f"(cross-lane environment collision)")
+            initial["port_cleanup"] = (
+                list(initial.get("port_cleanup") or [])
+                + list(confirm.get("port_cleanup") or []))
             initial["serial_confirmation"] = {**meta, "cleared": original}
             ts_print(
                 f"[final_quality_gate] UT serial confirmation cleared all "
@@ -440,6 +488,9 @@ def run_final_quality_gate(
         meta["reason"] = (confirm.get("detail", "")
                           or "serial confirmation did not run cleanly")
         initial["serial_confirmation"] = meta
+        initial["port_cleanup"] = (
+            list(initial.get("port_cleanup") or [])
+            + list(confirm.get("port_cleanup") or []))
         if not remaining:
             initial["detail"] = (
                 f"{initial.get('detail', '')}; serial confirmation could not "
@@ -506,6 +557,9 @@ def run_final_quality_gate(
         "failed_nodes": ut.get("failed_nodes", []),
         "blocking_nodes": ut.get("blocking_nodes", []),
         "serial_confirmation": ut.get("serial_confirmation"),
+        # Leftover fixed-port proxy processes reaped between UT lanes/groups
+        # (empty on non-Linux or when nothing was holding a port).
+        "port_cleanup": ut.get("port_cleanup") or [],
         "reduced": bool(ut.get("reduced", False)),
         # Did the release-lane requirements install run, and did it work?
         # Without this the only trace of a failed pip was a bare

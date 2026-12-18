@@ -29,6 +29,8 @@ import json
 import os
 import re
 import shutil
+import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -43,6 +45,25 @@ from main2main_flow.scripts.utils.utils import (
 )
 
 _BALANCE_TAG_BODY_TEST = "test_schedule_body_matches_pinned_release_tag"
+
+# Fixed ports bound by vllm-ascend's disaggregated_prefill_v1 proxy example
+# tests.  A pytest batch that exits can leave a uvicorn/proxy worker behind
+# holding one of these, so the next lane (even serialized) dies with
+# ``Address already in use`` (run 50227678329: main lane passed, release lane
+# failed all 8 layerwise-proxy setups on 19181, in both serial confirmation
+# and the reduced round).  ``MAIN2MAIN_UT_FIXED_PORTS`` adds comma/space
+# separated ports (``0`` disables the list), ``MAIN2MAIN_UT_PORT_CLEANUP=0``
+# disables the cleanup entirely.
+_UT_FIXED_PORTS: tuple[int, ...] = (19001, 19002, 19080, 19101, 19102, 19181)
+_UT_PORT_OWNER_TOKENS = (
+    "uvicorn",
+    "load_balance_proxy",
+    "proxy_layerwise",
+    "disaggregated_prefill",
+    "proxy_server",
+)
+_ADDRESS_IN_USE_RE = re.compile(
+    r"(?:127\.0\.0\.1|localhost|0\.0\.0\.0|\[::1\]|\[::\]):(\d{2,5})")
 
 _CPU_UT_A2_RE = re.compile(r"tests/ut/.+/a2(/|$)")
 _CPU_UT_A3_2_RE = re.compile(r"tests/ut/.+/a3_2(/|$)")
@@ -1050,6 +1071,372 @@ def _summarize_shards(summaries: list[str]) -> str:
     return ", ".join(parts)
 
 
+def _ut_port_cleanup_enabled() -> bool:
+    return os.environ.get(
+        "MAIN2MAIN_UT_PORT_CLEANUP", "1").lower() not in (
+            "0", "false", "no", "off")
+
+
+def _port_cleanup_supported() -> bool:
+    """Linux/proc only: the cleanup is a no-op on Windows/macOS."""
+    return os.name == "posix" and Path("/proc/net/tcp").exists()
+
+
+def _ut_fixed_ports() -> list[int]:
+    """Known fixed UT ports plus ``MAIN2MAIN_UT_FIXED_PORTS`` additions."""
+    ports = list(_UT_FIXED_PORTS)
+    raw = os.environ.get("MAIN2MAIN_UT_FIXED_PORTS")
+    if raw is not None:
+        stripped = raw.strip()
+        if stripped.lower() in ("0", "false", "no", "off", "none"):
+            return []
+        for tok in re.split(r"[\s,]+", stripped):
+            try:
+                port = int(tok)
+            except ValueError:
+                continue
+            if 0 < port < 65536 and port not in ports:
+                ports.append(port)
+    return ports
+
+
+def _in_use_ports_from_text(text: str) -> set[int]:
+    """Extract ``host:port``s from an ``Address already in use`` transcript.
+
+    The fixed list covers the current proxy tests; parsing the failed batch's
+    log lets a future test that picks another fixed port still get cleaned up
+    before the next lane/round starts.
+    """
+    if "address already in use" not in text.lower():
+        return set()
+    return {int(m.group(1))
+            for m in _ADDRESS_IN_USE_RE.finditer(text)
+            if 0 < int(m.group(1)) < 65536}
+
+
+def _listening_inodes_for_ports(ports: set[int]) -> dict[str, int]:
+    """Map /proc/net/tcp{,6} LISTEN socket inode -> local port."""
+    inodes: dict[str, int] = {}
+    for name in ("tcp", "tcp6"):
+        try:
+            lines = Path(f"/proc/net/{name}").read_text(
+                encoding="ascii", errors="replace").splitlines()[1:]
+        except OSError:
+            continue
+        for line in lines:
+            parts = line.split()
+            if len(parts) < 10 or parts[3] != "0A":
+                continue
+            try:
+                port = int(parts[1].rsplit(":", 1)[1], 16)
+            except (ValueError, IndexError):
+                continue
+            if port in ports:
+                inodes[parts[9]] = port
+    return inodes
+
+
+def _pids_holding_inodes(inodes: dict[str, int]) -> dict[int, set[int]]:
+    """Find PIDs whose fd table owns any of the listening socket inodes."""
+    wanted = {f"socket:[{ino}]": port for ino, port in inodes.items()}
+    holding: dict[int, set[int]] = {}
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        return holding
+    for entry in entries:
+        if not entry.isdigit():
+            continue
+        pid = int(entry)
+        fd_dir = f"/proc/{pid}/fd"
+        try:
+            fds = os.listdir(fd_dir)
+        except OSError:
+            continue
+        for fd in fds:
+            try:
+                target = os.readlink(f"{fd_dir}/{fd}")
+            except OSError:
+                continue
+            port = wanted.get(target)
+            if port is not None:
+                holding.setdefault(pid, set()).add(port)
+    return holding
+
+
+def _ancestor_pids() -> set[int]:
+    """Current process and its ancestors — never killed by port cleanup."""
+    protected: set[int] = set()
+    pid = os.getpid()
+    for _ in range(64):
+        if pid <= 1 or pid in protected:
+            break
+        protected.add(pid)
+        try:
+            stat = Path(f"/proc/{pid}/stat").read_text(
+                encoding="ascii", errors="replace")
+            ppid = int(stat.rsplit(")", 1)[1].split()[1])
+        except (OSError, ValueError, IndexError):
+            break
+        pid = ppid
+    return protected
+
+
+def _ut_port_owner_cmdline(pid: int, repo: Path | None) -> tuple[bool, str]:
+    """Whether ``pid`` looks like a leaked UT proxy/pytest process."""
+    try:
+        raw = Path(f"/proc/{pid}/cmdline").read_bytes()
+    except OSError:
+        return False, ""
+    cmdline = " ".join(
+        chunk.decode("utf-8", "replace") for chunk in raw.split(b"\0")
+        if chunk
+    ).strip()
+    if not cmdline:
+        return False, ""
+    low = cmdline.lower()
+    if any(token in low for token in _UT_PORT_OWNER_TOKENS):
+        return True, cmdline
+    if "python" in low:
+        if repo is not None:
+            repo_s = str(Path(repo).resolve())
+            if repo_s in cmdline:
+                return True, cmdline
+            try:
+                cwd = os.readlink(f"/proc/{pid}/cwd")
+            except OSError:
+                cwd = ""
+            if cwd == repo_s or cwd.startswith(repo_s + os.sep):
+                return True, cmdline
+    return False, cmdline
+
+
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text(
+            encoding="ascii", errors="replace")
+        if stat.rsplit(")", 1)[1].split()[0] == "Z":
+            return False  # zombie still answers kill(pid, 0)
+    except (OSError, IndexError):
+        pass
+    return True
+
+
+def _terminate_ut_port_owner(pid: int) -> str:
+    """SIGTERM then SIGKILL a leftover proxy process; returns the action."""
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return "already-gone"
+    except PermissionError:
+        return "kill-failed"
+    deadline = time.monotonic() + 1.0
+    while time.monotonic() < deadline:
+        if not _pid_alive(pid):
+            return "terminated"
+        time.sleep(0.05)
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except ProcessLookupError:
+        return "terminated"
+    except PermissionError:
+        return "kill-failed"
+    deadline = time.monotonic() + 1.0
+    while time.monotonic() < deadline:
+        if not _pid_alive(pid):
+            return "killed"
+        time.sleep(0.05)
+    return "still-alive"
+
+
+def _port_released(port: int) -> bool:
+    """Best-effort bind probe: True when nothing listens on the port."""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.bind(("127.0.0.1", port))
+        return True
+    except OSError:
+        return False
+    finally:
+        sock.close()
+
+
+def _free_fixed_ut_ports(repo: Path | None = None,
+                         extra_ports: set[int] | None = None,
+                         phase: str = "") -> list[dict]:
+    """Kill leaked UT proxy workers holding the fixed test ports.
+
+    Must only be called by the coordinator thread between jobs/groups: a
+    parallel shard sibling may legitimately own one of these ports while it
+    runs, so scanning inside ``_run_batch_job`` would kill live tests.
+
+    Only LISTEN sockets on the configured ports whose owning process matches
+    a proxy/uvicorn/repo command line are touched, and the current process
+    plus its ancestors are always protected; anything else is recorded as
+    skipped so a human can see why the cleanup did not help.  Returns the
+    action records (also persisted into quality_gate.json by the gate).
+    """
+    if not _ut_port_cleanup_enabled() or not _port_cleanup_supported():
+        return []
+    ports = set(_ut_fixed_ports())
+    ports |= {int(p) for p in (extra_ports or [])
+              if p and 0 < int(p) < 65536}
+    if not ports:
+        return []
+    listeners = _listening_inodes_for_ports(ports)
+    if not listeners:
+        return []
+    holding = _pids_holding_inodes(listeners)
+    if not holding:
+        records = [{
+            "phase": phase,
+            "port": sorted(set(listeners.values())),
+            "pid": None,
+            "cmdline": "",
+            "action": "unowned-listener",
+        }]
+        ts_print(f"[pre_ci] ut: fixed-port cleanup ({phase or 'cleanup'}): "
+                 f"listener(s) on {records[0]['port']} have no visible "
+                 f"owning PID")
+        return records
+    protected = _ancestor_pids()
+    records: list[dict] = []
+    acted_ports: set[int] = set()
+    for pid in sorted(holding):
+        port_set = sorted(holding[pid])
+        if pid in protected:
+            records.append({"phase": phase, "port": port_set, "pid": pid,
+                            "cmdline": "", "action": "skipped-protected"})
+            continue
+        matched, cmdline = _ut_port_owner_cmdline(pid, repo)
+        if not matched:
+            records.append({"phase": phase, "port": port_set, "pid": pid,
+                            "cmdline": cmdline[:240],
+                            "action": "skipped-unrecognized"})
+            ts_print(f"[pre_ci] ut: fixed-port cleanup ({phase or 'cleanup'}): "
+                     f"leaving pid={pid} on port(s) {port_set} — command line "
+                     f"does not look like a UT proxy process")
+            continue
+        action = _terminate_ut_port_owner(pid)
+        records.append({"phase": phase, "port": port_set, "pid": pid,
+                        "cmdline": cmdline[:240], "action": action})
+        acted_ports.update(port_set)
+        ts_print(f"[pre_ci] ut: fixed-port cleanup ({phase or 'cleanup'}): "
+                 f"pid={pid} port(s)={port_set} action={action} "
+                 f"cmd={' '.join(cmdline.split())[:160]}")
+    for port in sorted(acted_ports):
+        if not _port_released(port):
+            records.append({"phase": phase, "port": [port], "pid": None,
+                            "cmdline": "", "action": "still-listening"})
+            ts_print(f"[pre_ci] ut: fixed-port cleanup ({phase or 'cleanup'}): "
+                     f"port {port} still occupied after cleanup")
+    return records
+
+
+def _terminate_batch_process_group(proc: subprocess.Popen) -> None:
+    """SIGTERM the batch's process group, then let the caller reap it."""
+    if os.name == "posix":
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+    else:
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+def _reap_batch_process_group(proc: subprocess.Popen) -> None:
+    """SIGKILL whatever is left in the batch's process group.
+
+    Called in a ``finally`` even after pytest exited 0: a test can leave a
+    uvicorn/proxy worker behind in the same process group, and that worker
+    keeps the fixed port bound for the next lane.  Children that escaped the
+    group (``start_new_session`` inside a fixture) are handled by
+    ``_free_fixed_ut_ports`` between groups.
+    """
+    if os.name == "posix":
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+    try:
+        if proc.poll() is None:
+            proc.kill()
+    except OSError:
+        pass
+    try:
+        proc.wait(timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+
+
+def _run_batch_process(cmd: list[str], *, cwd: str, env: dict,
+                       timeout: float, out_path: Path,
+                       err_path: Path) -> tuple[int, bool, str]:
+    """Run one pytest batch in its own process session.
+
+    Returns ``(exit_code, timed_out, combined_output)``.  Output goes to
+    files rather than PIPE: a leaked child inheriting the pipe would keep
+    ``communicate()`` waiting for EOF even after pytest itself exited, turning
+    a clean batch into a timeout.  Every path kills the whole process group
+    so a test-spawned uvicorn cannot outlive the batch.
+    """
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    popen_kwargs: dict = {
+        "cwd": cwd,
+        "env": env,
+        "stdin": subprocess.DEVNULL,
+    }
+    if os.name == "posix":
+        # New session => the child's PID is its process-group ID, so killpg
+        # reaches every worker pytest spawned.
+        popen_kwargs["start_new_session"] = True
+    timed_out = False
+    code = -1
+    proc: subprocess.Popen | None = None
+    try:
+        with open(out_path, "w", encoding="utf-8", errors="replace") as out_f, \
+                open(err_path, "w", encoding="utf-8", errors="replace") as err_f:
+            proc = subprocess.Popen(cmd, stdout=out_f, stderr=err_f,
+                                    **popen_kwargs)
+            try:
+                proc.wait(timeout=timeout)
+                code = proc.returncode if proc.returncode is not None else -1
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                _terminate_batch_process_group(proc)
+                code = proc.returncode if proc.returncode is not None else -1
+            finally:
+                _reap_batch_process_group(proc)
+    finally:
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.kill()
+                proc.wait(timeout=10)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+    parts = []
+    for path in (out_path, err_path):
+        try:
+            parts.append(path.read_text(encoding="utf-8", errors="replace"))
+        except OSError:
+            pass
+    return code, timed_out, "".join(parts)
+
+
 def _run_batch_job(job: dict) -> dict:
     """Run ONE (lane, shard) pytest batch.  Never raises.
 
@@ -1090,21 +1477,23 @@ def _run_batch_job(job: dict) -> dict:
     timed_out = False
     ts_print(f"\n[pre_ci] ut: === batch [{job['label']}/{job['run_name']}] "
              f"PYTHONPATH={env.get('PYTHONPATH', '')} ===")
+    part = Path(job["part_path"])
+    out_path = part.with_name(part.name + ".stdout")
+    err_path = part.with_name(part.name + ".stderr")
     try:
-        rr = subprocess.run(
-            cmd, cwd=str(job["repo"]), capture_output=True, text=True,
-            env=env, timeout=job["timeout"],
+        code, timed_out, raw = _run_batch_process(
+            cmd, cwd=str(job["repo"]), env=env,
+            timeout=job["timeout"], out_path=out_path, err_path=err_path,
         )
-        out = strip_ansi(rr.stdout + rr.stderr)
-        code = rr.returncode
-    except subprocess.TimeoutExpired as exc:
-        timed_out = True
-        partial = exc.stdout or ""
-        if isinstance(partial, bytes):
-            partial = partial.decode("utf-8", "replace")
-        out = strip_ansi(partial)
+        out = strip_ansi(raw)
     except Exception as exc:  # noqa: BLE001 — one shard must not kill others
         out = f"harness error: {exc}"
+    finally:
+        for path in (out_path, err_path):
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
     # Each job owns its own log part: concurrent jobs appending to one file
     # would interleave tracebacks, and the spliced log must stay byte-stable
     # regardless of which shard finished first.
@@ -1113,7 +1502,6 @@ def _run_batch_job(job: dict) -> dict:
         f"# repo: {Path(job['repo']).resolve()}\n"
         f"# vllm: {Path(job['vllm_tree']).resolve()}\n"
         f"# PYTHONPATH: {env.get('PYTHONPATH', '')}\n")
-    part = Path(job["part_path"])
     try:
         part.write_text(
             f"{job['header']}{env_header}"
@@ -1414,6 +1802,19 @@ def check_ut(repo: Path, vllm_path: str | Path | None = None,
                     f"{re.sub(r'[^0-9A-Za-z_.-]', '_', label)}.{idx}.part"),
             })
 
+    port_cleanup: list[dict] = []
+
+    def _cleanup_fixed_ports(phase: str,
+                             extra_ports: set[int] | None = None) -> None:
+        # Coordinator-only: never call from inside a batch worker (a
+        # parallel sibling may legitimately own one of the fixed ports).
+        if not _ut_port_cleanup_enabled() or not _port_cleanup_supported():
+            return
+        records = _free_fixed_ut_ports(
+            repo=repo, extra_ports=extra_ports, phase=phase)
+        if records:
+            port_cleanup.extend(records)
+
     try:
         # Swap INSIDE the try: any raise between here and the fan-out (or in
         # it) still reaches the finally and restores the install's bytes.
@@ -1443,8 +1844,11 @@ def check_ut(repo: Path, vllm_path: str | Path | None = None,
         else:
             groups = [[j for j in jobs if j["label"] == label]
                       for label, _v, _ver in versions]
+        _cleanup_fixed_ports("before-fanout")
         results: list[dict] = []
         for group in groups:
+            if not group:
+                continue
             workers = _ut_job_workers(len(group))
             if workers > 1:
                 # N pytest processes on one box: let each own a single
@@ -1457,6 +1861,23 @@ def check_ut(repo: Path, vllm_path: str | Path | None = None,
             else:
                 group_results = [_run_batch_job(j) for j in group]
             results.extend(group_results)
+            # Between serial groups this is what clears a proxy worker the
+            # just-finished lane leaked on a fixed port; after the final
+            # group it keeps the orphan from leaking into the next gate
+            # round / e2e lane.  Any port named by an Address-already-in-use
+            # log is added to the fixed list for this sweep.
+            extra_ports: set[int] = set()
+            if _ut_port_cleanup_enabled() and _port_cleanup_supported():
+                for res in group_results:
+                    try:
+                        txt = Path(res["part_path"]).read_text(
+                            encoding="utf-8", errors="replace")
+                    except OSError:
+                        continue
+                    extra_ports |= _in_use_ports_from_text(txt)
+            phase = ("after-parallel" if parallel_mode
+                     else f"after-{group[0]['label']}")
+            _cleanup_fixed_ports(phase, extra_ports)
 
         # Deterministic log: concatenate the per-job parts in (lane, shard)
         # order, NOT in completion order.
@@ -1642,12 +2063,20 @@ def check_ut(repo: Path, vllm_path: str | Path | None = None,
                       if reduced else f"{len(cpu_files)} files")
         batch_note = ("single-process batch" if shard_count == 1
                       else f"{len(jobs)}-process batch, contiguous shards")
+        cleanup_note = ""
+        acted = [r for r in port_cleanup
+                 if r.get("action") in ("terminated", "killed")]
+        if acted:
+            ports = sorted({p for r in acted for p in r.get("port", [])})
+            cleanup_note = (
+                f"; cleared {len(acted)} leftover proxy process(es) on "
+                f"port(s) {', '.join(map(str, ports))}")
         if all_files_clean:
             ts_print(f"\n[pre_ci] ut: OK — {scope_note} clean")
             return {"violations": [],
                     "detail": f"UT clean ({scope_note}, "
                               f"{batch_note})" + aggregate_note
-                    + baseline_note + install_note,
+                    + baseline_note + install_note + cleanup_note,
                     "log_path": str(log_path),
                     "venv_python": str(venv_python) if venv_dir else "",
                     "failed_nodes": failed_nodes,
@@ -1655,6 +2084,7 @@ def check_ut(repo: Path, vllm_path: str | Path | None = None,
                     "blocking_unparsed": blocking_unparsed,
                     "lanes_parallel": lanes_ran_parallel,
                     "release_install": release_install,
+                    "port_cleanup": port_cleanup,
                     "reduced": reduced}
         ts_print(f"\n[pre_ci] ut: {len(all_violations)} NEW failure(s) "
                  f"(blocking):")
@@ -1664,7 +2094,8 @@ def check_ut(repo: Path, vllm_path: str | Path | None = None,
             ts_print(f"  ... and {len(all_violations) - 20} more")
         return {"violations": all_violations,
                 "detail": f"{len(all_violations)} new UT failure(s): "
-                          + "; ".join(details) + baseline_note + install_note,
+                          + "; ".join(details) + baseline_note + install_note
+                          + cleanup_note,
                 "log_path": str(log_path),
                 "venv_python": str(venv_python) if venv_dir else "",
                 "failed_nodes": failed_nodes,
@@ -1672,6 +2103,7 @@ def check_ut(repo: Path, vllm_path: str | Path | None = None,
                 "blocking_unparsed": blocking_unparsed,
                 "lanes_parallel": lanes_ran_parallel,
                 "release_install": release_install,
+                "port_cleanup": port_cleanup,
                 "reduced": reduced}
     finally:
         # The venv persists across attempts/steps (recreated only on numpy
