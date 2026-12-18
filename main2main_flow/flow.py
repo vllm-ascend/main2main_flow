@@ -32,7 +32,7 @@ from main2main_flow.scripts.utils.pre_ci_check import (compute_base_broken_impor
 from main2main_flow.scripts.utils.lessons import (
     persist_lessons, submit_step_lesson, submit_gate_lesson,
     submit_pre_ci_exhausted_lesson, submit_pre_ci_lesson)
-from main2main_flow.scripts.utils.push_to_github import push_and_create_pr, resolve_squash_baseline
+from main2main_flow.scripts.utils.push_to_github import (push_and_create_pr, push_backup_branch, resolve_squash_baseline)
 from main2main_flow.scripts.utils.pr_ci_monitor import watch_and_fix
 from main2main_flow.scripts.utils.run_summary import (
     emit_run_summary, record_pre_ci_attempt)
@@ -66,7 +66,7 @@ from main2main_flow.scripts.utils.utils import (
     FINAL_CODE_STRUCTURE_GUIDE_FILE, GENERATED_ARTIFACT_DIRS, run_git,
     run_git_bytes, quarantine_untracked, untracked_paths,
     exclude_generated_artifacts, ts_print,
-    GATE_E2E_RESULT_FILE, GATE_E2E_INHERITED_FILE, FINAL_STATUS_FILE, INTERFACE_RUN_DIR,
+    GATE_E2E_RESULT_FILE, GATE_E2E_INHERITED_FILE, GATE_STATUS_FILE, FINAL_STATUS_FILE, INTERFACE_RUN_DIR,
     TEST_ARTIFACT_QUARANTINE_FILE, GATE_E2E_CRASH_FILE,
     INTERFACE_QA_REPORT_FILE, INTERFACE_STATUS_FILE,
     UPSTREAM_COMMITS_FILE,
@@ -204,6 +204,27 @@ def _e2e_runtime_scope_enabled() -> bool:
     """
     return os.getenv("MAIN2MAIN_E2E_RUNTIME_SCOPE", "1").lower() not in (
         "0", "false", "no", "off")
+
+
+def _gate_failure_pr_enabled() -> bool:
+    """Whether a static/UT gate failure keeps a draft PR for ``/main2main --fix``.
+
+    Default ON.  ``MAIN2MAIN_GATE_FAILURE_PR=0`` falls back to a branch-only
+    backup (the branch is still preserved when the backup switch is on).
+    """
+    return os.getenv("MAIN2MAIN_GATE_FAILURE_PR", "1").lower() not in (
+        "0", "false", "no", "off", "")
+
+
+def _gate_failure_backup_enabled() -> bool:
+    """Whether a gate failure pushes a backup branch.
+
+    Default ON.  Covers e2e / release smoke failures (branch only, no PR per
+    the 2026-10-15 red-e2e-does-not-ship rule) and static failures when the
+    draft-PR switch is off.
+    """
+    return os.getenv("MAIN2MAIN_GATE_FAILURE_BACKUP", "1").lower() not in (
+        "0", "false", "no", "off", "")
 
 
 def _resolve_test_cases() -> list[str] | None:
@@ -725,6 +746,9 @@ class Main2MainFlow:
 
     def __init__(self, **kwargs):
         self.state = Main2MainState(**kwargs)
+        # Set by _final_quality_gate on failure: {kind, detail,
+        # failed_checks, failed_ut_nodes}.  Empty when the gate passed.
+        self._gate_failure: dict = {}
 
     def _load_interface_report(self):
         """Disable unusable evidence instead of interrupting the existing flow."""

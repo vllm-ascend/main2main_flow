@@ -85,6 +85,10 @@ PR_CI_WATCH_RESULT_FILE = "pr_ci_watch_result.json"
 # Gate main e2e evidence (flow._run_gate_e2e), written into quality_gate/.
 GATE_E2E_RESULT_FILE = "gate_e2e_result.json"
 GATE_E2E_INHERITED_FILE = "gate_e2e_inherited.json"
+# Final quality gate failure classification (flow._final_quality_gate),
+# written into quality_gate/.  kind = static | e2e | smoke, plus failed
+# check names / UT nodes for the PR body and branch-backup decision.
+GATE_STATUS_FILE = "gate_status.json"
 # Untracked paths that appeared WHILE an e2e run was executing (test output,
 # engine crash dumps) — quarantined instead of entering the adaptation diff.
 TEST_ARTIFACT_QUARANTINE_FILE = "artifact-quarantine.md"

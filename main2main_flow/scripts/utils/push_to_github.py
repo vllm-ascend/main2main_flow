@@ -458,6 +458,31 @@ def _push_with_lease(ascend_path: Path, branch: str) -> None:
                     lease_branch=branch)
 
 
+def _push_branch_to_fork(ascend_path: Path, branch: str, head_fork: str,
+                         base_ref: str = "") -> str:
+    """Push *branch* to the fork (or origin in local mode).
+
+    Returns the PR head ref (``owner:branch`` for a fork push, plain branch
+    for local).  Shared by the normal PR path and the gate-failure backup
+    path so both use the same push hardening and origin restoration.
+    """
+    if not head_fork:
+        _force_squash(ascend_path, base_ref, branch)
+        run_git(ascend_path, "push", "origin", branch)
+        ts_print(f"[push] Pushed branch '{branch}'.")
+        return branch
+    saved_origin = run_git(ascend_path, "config", "--get", "remote.origin.url").strip()
+    fork_url = f"https://github.com/{head_fork}.git"
+    try:
+        run_git(ascend_path, "remote", "set-url", "origin", fork_url)
+        ts_print(f"[push] Set origin to {fork_url}")
+        _git_push(ascend_path, branch, base_ref=base_ref)
+        ts_print(f"[push] Pushed to {fork_url}")
+    finally:
+        run_git(ascend_path, "remote", "set-url", "origin", saved_origin)
+    return f"{head_fork.split('/')[0]}:{branch}"
+
+
 def _close_old_main2main_prs(github_repo: str, current_pr_number: str) -> None:
     """Close all open *draft* main2main auto-PRs except the current one.
 
@@ -525,6 +550,40 @@ def _update_baseline_ref(ascend_path: Path, head_fork: str,
                     f"{source_branch}:refs/heads/{baseline_ref}",
                     "--force")
     ts_print(f"[push] Updated {baseline_ref} -> {source_branch}")
+
+
+def _update_baseline_after_push(ascend_path: Path, head_fork: str,
+                                branch: str,
+                                update_baseline: bool = True) -> bool:
+    """Write the baseline ref after a push, unless the gate failed.
+
+    A tree that failed the final quality gate must never become tomorrow's
+    baseline: the next daily run would inherit an unverified adaptation.
+    The fix chain writes the baseline back once a repair is verified.
+    """
+    if not update_baseline:
+        ts_print("[push] Gate failed -> baseline ref NOT updated "
+                 "(the /main2main --fix chain writes it after a verified repair)")
+        return False
+    if not branch:
+        return False
+    baseline_ok = False
+    for attempt in range(1, 4):
+        try:
+            _update_baseline_ref(ascend_path, head_fork, branch)
+            baseline_ok = True
+            break
+        except Exception as exc:
+            ts_print(f"[push] baseline ref update attempt "
+                     f"{attempt}/3 FAILED: {exc}", flush=True)
+            if attempt < 3:
+                time.sleep(30 * attempt)
+    if not baseline_ok:
+        ts_print("::error::[push] baseline ref NOT updated — the "
+                 "next run will adapt from upstream/main (fresh "
+                 "mode) instead of the accumulated baseline",
+                 flush=True)
+    return baseline_ok
 
 
 def _ready_pr_head_branches(github_repo: str) -> set[str] | None:
@@ -681,6 +740,7 @@ def push_and_create_pr(
     labels: list[str] | None = None,
     branch_name: str = "",
     base_ref: str = "",
+    update_baseline: bool = True,
 ) -> str:
     """Create a branch (or reuse current), push to fork, and open a GitHub PR.
 
@@ -712,12 +772,6 @@ def push_and_create_pr(
     if is_detached and not has_patch:
         ts_print("[push] Detached HEAD and no patch to apply, cannot push.", file=sys.stderr)
         return ""
-
-    # Save current origin URL so we can restore it after push
-    # Use `git config --get` (not `git remote get-url`) to read the RAW stored URL
-    # without insteadOf rewrites — otherwise the saved URL becomes a ghfast.top URL
-    # and `gh pr create` later can't recognize the GitHub host.
-    _saved_origin_url = run_git(ascend_path, "config", "--get", "remote.origin.url").strip()
 
     try:
         # Tell gh CLI about github.com directly.  When the runner uses a git
@@ -781,21 +835,8 @@ def push_and_create_pr(
             ts_print("[push] No final_target.patch found, using branch commits directly.")
 
         # ---- push ----
-        if head_fork:
-            # Switch origin to the target fork repo (bypass mirror proxy for push),
-            # push, then restore the original origin URL.
-            fork_url = f"https://github.com/{head_fork}.git"
-            run_git(ascend_path, "remote", "set-url", "origin", fork_url)
-            ts_print(f"[push] Set origin to {fork_url}")
-            _git_push(ascend_path, branch, base_ref=base_ref)
-            head_ref = f"{head_fork.split('/')[0]}:{branch}"
-            ts_print(f"[push] Pushed to {fork_url}")
-            run_git(ascend_path, "remote", "set-url", "origin", _saved_origin_url)
-        else:
-            _force_squash(ascend_path, base_ref, branch)
-            run_git(ascend_path, "push", "origin", branch)
-            head_ref = branch
-            ts_print(f"[push] Pushed branch '{branch}'.")
+        head_ref = _push_branch_to_fork(
+            ascend_path, branch, head_fork, base_ref=base_ref)
 
         # ---- PR ----
         base_branch = _detect_default_branch(ascend_path, remote="origin")
@@ -891,23 +932,8 @@ def push_and_create_pr(
         # top instead of starting from upstream/main.  Must not be lost to
         # a transient failure silently: without it the next run falls back
         # to fresh mode and the incremental adaptation state is gone.
-        if branch:
-            baseline_ok = False
-            for attempt in range(1, 4):
-                try:
-                    _update_baseline_ref(ascend_path, head_fork, branch)
-                    baseline_ok = True
-                    break
-                except Exception as exc:
-                    ts_print(f"[push] baseline ref update attempt "
-                             f"{attempt}/3 FAILED: {exc}", flush=True)
-                    if attempt < 3:
-                        time.sleep(30 * attempt)
-            if not baseline_ok:
-                ts_print("::error::[push] baseline ref NOT updated — the "
-                         "next run will adapt from upstream/main (fresh "
-                         "mode) instead of the accumulated baseline",
-                         flush=True)
+        _update_baseline_after_push(
+            ascend_path, head_fork, branch, update_baseline=update_baseline)
 
         # ---- delete old main2main_auto_* timestamped branches ----
         keep_n = int(os.getenv("MAIN2MAIN_KEEP_BRANCHES", "3"))
@@ -935,6 +961,64 @@ def push_and_create_pr(
             ts_print("[push] Restored original ref.")
 
     return pr_url
+
+
+def push_backup_branch(ascend_path: Path, head_fork: str,
+                       branch_name: str = "", base_ref: str = "") -> str:
+    """Push the current adaptation branch as a gate-failure backup.
+
+    Used when the final gate failed on e2e / release smoke (no PR per the
+    2026-10-15 ruling) or when the gate-failed draft PR is disabled.  Only
+    the branch is pushed: no PR, no labels, no old-PR cleanup, and no
+    baseline ref update.  Returns the pushed branch name, or "" when it
+    could not be pushed.
+    """
+    if not head_fork:
+        ts_print("[push] HEAD_FORK is empty, cannot push backup branch.",
+                 file=sys.stderr)
+        return ""
+    current = run_git(ascend_path, "branch", "--show-current").strip()
+    if current and current not in ("main", "master"):
+        branch = current
+    else:
+        branch = branch_name or (
+            f"main2main_auto_{datetime.now().strftime('%Y-%m-%d_%H-%M')}")
+        run_git(ascend_path, "checkout", "-b", branch)
+        ts_print(f"[push] Created backup branch '{branch}'.")
+
+    # Gate fixes are uncommitted working-tree edits (the steps were already
+    # squashed by generate_final_post).  Fold them into the branch commit so
+    # the backup matches the tree the gate actually evaluated.
+    ci_config_guard.strip(ascend_path, "gate-failure backup")
+    run_git(ascend_path, "add", "-A")
+    cached = subprocess.run(
+        ["git", "diff", "--cached", "--stat"], cwd=str(ascend_path),
+        capture_output=True, text=True,
+    ).stdout.strip()
+    if cached:
+        count = 0
+        if base_ref:
+            r = subprocess.run(
+                ["git", "rev-list", "--count", f"{base_ref}..HEAD"],
+                cwd=str(ascend_path), capture_output=True, text=True,
+            )
+            try:
+                count = int(r.stdout.strip() or "0")
+            except ValueError:
+                count = 0
+        if count > 0:
+            run_git(ascend_path, "commit", "--amend", "--no-edit")
+            ts_print("[push] Amended backup branch commit with gate fixes.")
+        else:
+            ts = datetime.now().strftime("%Y%m%d-%H%M%S")
+            run_git(ascend_path, "commit", "-s", "-m",
+                    _build_commit_msg("", "", ts))
+            ts_print("[push] Committed gate fixes onto backup branch.")
+
+    _push_branch_to_fork(ascend_path, branch, head_fork, base_ref=base_ref)
+    ts_print(f"[push] Backup branch pushed to {head_fork}:{branch} "
+             "(no PR, baseline untouched)")
+    return branch
 
 
 def _build_commit_msg(old_commit: str, new_commit: str, ts: str) -> str:
