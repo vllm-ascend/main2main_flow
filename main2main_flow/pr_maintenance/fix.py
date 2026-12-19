@@ -105,7 +105,8 @@ CHAIN_JOB_PREFIX = "main2main fix:"
 COMMAND_JOBS = {"discover", "authorize", "react", "run", "fix-retry"}
 
 IGNORED_CONCLUSIONS = {"success", "neutral", "skipped"}
-AGGREGATOR_MARKERS = ("ci-gate",)
+AGGREGATOR_MARKERS = ("ci-gate", "publish suite status")
+_RUN_URL_RE = re.compile(r"/actions/runs/(\d+)")
 # A cancelled check-run is never actionable: it means the run was replaced
 # (or a sibling job failed and this one never ran).  Its log is empty, so
 # classifying it used to add pure noise to every round.
@@ -163,8 +164,12 @@ _PYTEST_COLLECT_ERROR_RE = re.compile(
 # keep that test green.  PR 26608: the log matched neither a pytest nor a
 # mypy signature, classify_log called it infra, and the deterministic
 # analysis was "repaired" with a rerun that reproduced it byte-identically.
+# The path is not restricted to tests/: a finding in vllm_ascend source is
+# still a fixable code defect; tests/ paths additionally route a pytest target
+# while source paths are fixed from the finding evidence and verified by the
+# guard set.
 _CODEQL_FINDING_RE = re.compile(
-    r"^\s*CodeQL finding \(new\):\s+\S+\s+at\s+(tests/\S+?\.py):\d+", re.M
+    r"^\s*CodeQL finding \(new\):\s+\S+\s+at\s+(\S+?\.py):\d+", re.M
 )
 # The vllm checkout inside a selected-tests job log:
 # "From https://github.com/vllm-project/vllm\n * tag v0.34.0 -> FETCH_HEAD"
@@ -249,6 +254,12 @@ def _extract_failed_targets(text: str) -> list[str]:
     found += [m.group(1) for m in _PYTEST_COLLECT_ERROR_RE.finditer(text)]
     found += [m.group(1) for m in _CODEQL_FINDING_RE.finditer(text)]
     return [t for t in dict.fromkeys(found) if t.startswith("tests/")]
+
+
+def _extract_codeql_findings(text: str) -> list[str]:
+    """Every new CodeQL finding path named in a log (tests or source)."""
+    normalized = _monitor().normalize_log(text)
+    return list(dict.fromkeys(match.group(1) for match in _CODEQL_FINDING_RE.finditer(normalized)))
 
 
 def _extract_vllm_ref(text: str) -> str:
@@ -349,16 +360,163 @@ def _check_runs(repo: str, sha: str) -> list[dict]:
     return [check for page in pages for check in page.get("check_runs", [])]
 
 
-def _await_checks(repo: str, sha: str, wait_minutes: int) -> list[dict] | None:
-    """Poll the head's check-runs until terminal; None while still running."""
+def _parse_run_id(url: str) -> str:
+    match = _RUN_URL_RE.search(url or "")
+    return match.group(1) if match else ""
+
+
+def _commit_statuses(repo: str, sha: str) -> list[dict]:
+    """Latest commit status per context on *sha* (Combined Status API).
+
+    Refactored vllm-ascend CI publishes its suite verdicts
+    (ci-basic/ci-e2e/ci-e2e-a5/ci-e2e-main2main) as commit statuses on the
+    PR head SHA; their ``target_url`` points at the PR CI workflow run.
+    Dispatch-triggered PR CI runs attach their job check-runs to the default
+    branch SHA instead, so the statuses are the only link from the PR head to
+    those jobs.  The API returns the single latest status per context.
+    """
+    pages = gh_json(
+        [f"repos/{repo}/commits/{sha}/status?per_page=100", "--paginate", "--slurp"]
+    )
+    if not isinstance(pages, list):
+        return []
+    statuses: dict[str, dict] = {}
+    for page in pages:
+        if not isinstance(page, dict):
+            continue
+        for status in page.get("statuses") or []:
+            context = status.get("context", "")
+            if context and context not in statuses:
+                statuses[context] = status
+    return list(statuses.values())
+
+
+def _status_run_ids(statuses: list[dict]) -> list[str]:
+    """Run ids linked from the head's commit statuses, in order, deduped."""
+    run_ids: list[str] = []
+    for status in statuses:
+        run_id = _parse_run_id(status.get("target_url", ""))
+        if run_id and run_id not in run_ids:
+            run_ids.append(run_id)
+    return run_ids
+
+
+def _artifact_head_sha(repo: str, run_id: str) -> str:
+    """PR head SHA recorded in a run's ``ci-gate-result-*`` artifact."""
+    try:
+        artifacts = _list_artifacts(repo, run_id)
+    except (RuntimeError, OSError):
+        return ""
+    for artifact in artifacts:
+        name = str(artifact.get("name", ""))
+        if not name.startswith("ci-gate-result-"):
+            continue
+        dest = Path(tempfile.mkdtemp(prefix="ci-gate-result-"))
+        try:
+            _download_artifact(repo, artifact["id"], dest)
+            for path in dest.rglob("*.json"):
+                try:
+                    data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+                except (OSError, ValueError):
+                    continue
+                if isinstance(data, dict) and data.get("head_sha"):
+                    return str(data["head_sha"])
+        except (RuntimeError, OSError, zipfile.BadZipFile):
+            continue
+        finally:
+            shutil.rmtree(dest, ignore_errors=True)
+    return ""
+
+
+def _discover_pr_run_ids(repo: str, pr: int, head_sha: str) -> list[str]:
+    """Fallback run discovery when no head commit status links a run.
+
+    A future CI refactor may rename or drop the suite statuses.  List recent
+    runs (newest first) and keep the ones whose display title names this PR —
+    verified against the run's ``ci-gate-result-*`` artifact head_sha when the
+    run itself was dispatched on a different ref — plus any pull_request run
+    whose head_sha is the PR head.
+    """
+    data = gh_json([f"repos/{repo}/actions/runs?per_page=100"])
+    if not isinstance(data, dict):
+        return []
+    marker = f"PR #{pr}"
+    run_ids: list[str] = []
+    for run in data.get("workflow_runs") or []:
+        if not isinstance(run, dict):
+            continue
+        run_id = str(run.get("id", ""))
+        if not run_id or run.get("event") in ("issue_comment",):
+            continue
+        title = str(run.get("display_title") or run.get("name") or "")
+        if marker not in title and run.get("head_sha") != head_sha:
+            continue
+        if run.get("head_sha") != head_sha and _artifact_head_sha(repo, run_id) != head_sha:
+            continue
+        if run_id not in run_ids:
+            run_ids.append(run_id)
+    return run_ids
+
+
+def _dedupe_jobs(jobs: list[dict]) -> list[dict]:
+    """Deduplicate job records across discovery sources."""
+    seen: set[tuple[str, str, str]] = set()
+    result: list[dict] = []
+    for job in jobs:
+        key = (str(job.get("run_id", "")), str(job.get("job_id", "")), str(job.get("name", "")))
+        if key in seen:
+            continue
+        seen.add(key)
+        result.append(job)
+    return result
+
+
+def _await_ci(
+    repo: str, sha: str, wait_minutes: int
+) -> tuple[list[dict], list[dict]] | None:
+    """Poll head check-runs and commit statuses until the CI verdict settles.
+
+    Returns ``(check_runs, commit_statuses)`` when all head check-runs are
+    completed, no pending status still points at an active run, and at least
+    one suite status or a ``ci-gate`` check-run has appeared.  Returns None on
+    timeout.
+    """
     deadline = time.monotonic() + wait_minutes * 60
     while True:
         runs = _check_runs(repo, sha)
-        if runs and all(check.get("status") == "completed" for check in runs):
-            return runs
+        statuses = _commit_statuses(repo, sha)
+        checks_done = bool(runs) and all(check.get("status") == "completed" for check in runs)
+        active_pending = False
+        for status in statuses:
+            if status.get("state") != "pending":
+                continue
+            run_id = _parse_run_id(status.get("target_url", ""))
+            if not run_id:
+                active_pending = True
+                break
+            run = gh_json([f"repos/{repo}/actions/runs/{run_id}"])
+            if not isinstance(run, dict) or run.get("status") != "completed":
+                active_pending = True
+                break
+        have_verdict = bool(statuses) or any(
+            check.get("name") == "ci-gate" for check in runs
+        )
+        if checks_done and not active_pending and have_verdict:
+            return runs, statuses
         if time.monotonic() >= deadline:
             return None
         time.sleep(SCAN_POLL_SECONDS)
+
+
+def _gate_failure(checks: list[dict]) -> dict | None:
+    """The newest completed ``ci-gate`` check-run when it failed."""
+    current, _ = _monitor().collapse_superseded(checks)
+    for check in current:
+        if "ci-gate" not in (check.get("name") or "").lower():
+            continue
+        if check.get("status") == "completed" and check.get("conclusion") == "failure":
+            return check
+    return None
 
 
 def _candidate_failures(checks: list[dict]) -> list[dict]:
@@ -404,32 +562,42 @@ def _failed_from_checks(checks: list[dict]) -> list[dict]:
 def _failed_from_run(repo: str, run_id: str) -> list[dict]:
     """Failed jobs of one workflow run, excluding the chain's own CPU jobs.
 
-    The check-runs of a repository_dispatch- or workflow_dispatch-triggered
-    chain attach to the default-branch sha, so the check-run list has to be
-    filtered back to the run that is being inspected (its id rides in every
-    details_url).
+    Uses the Actions jobs API directly instead of check-runs: refactored
+    vllm-ascend CI triggers PR CI via ``repository_dispatch``, whose job
+    check-runs attach to the default-branch SHA rather than the PR head, and
+    a future CI change may move them again.  The jobs endpoint always returns
+    the run's own jobs for any event type.
     """
-    run = gh_json([f"repos/{repo}/actions/runs/{run_id}"])
-    sha = run.get("head_sha", "")
-    if not sha:
-        return []
+    pages = gh_json(
+        [f"repos/{repo}/actions/runs/{run_id}/jobs?per_page=100", "--paginate", "--slurp"]
+    )
+    jobs: list[dict] = []
+    if isinstance(pages, list):
+        for page in pages:
+            if isinstance(page, dict):
+                jobs.extend(page.get("jobs") or [])
     failed = []
-    for check in _check_runs(repo, sha):
+    for job in jobs:
         # The chain's own write-back job is still running while it dispatches
         # the next round; an in-flight job is never evidence of anything.
-        if check.get("status") != "completed":
+        if job.get("status") != "completed":
             continue
-        if check.get("conclusion") in NON_ACTIONABLE_CONCLUSIONS:
+        conclusion = job.get("conclusion")
+        if conclusion in NON_ACTIONABLE_CONCLUSIONS:
             continue
-        name = check.get("name", "")
+        name = job.get("name", "")
         if name.startswith(CHAIN_JOB_PREFIX) or name in COMMAND_JOBS:
             continue
         if any(marker in name.lower() for marker in AGGREGATOR_MARKERS):
             continue
-        check_run_id, job_id = _parse_details_url(check.get("details_url", ""))
-        if check_run_id != run_id:
-            continue
-        failed.append({"name": name, "run_id": run_id, "job_id": job_id, "conclusion": check.get("conclusion")})
+        failed.append(
+            {
+                "name": name,
+                "run_id": str(job.get("run_id") or run_id),
+                "job_id": str(job.get("id", "")),
+                "conclusion": conclusion,
+            }
+        )
     return failed
 
 
@@ -750,6 +918,8 @@ def _build_digest(
             lines.append(f"job log unavailable: {record['fetch_error']}")
         for path in record.get("artifact_logs", []):
             lines.append(f"run log (pytest): {path}")
+        if record.get("codeql_findings"):
+            lines.append("codeql findings: " + ", ".join(record["codeql_findings"]))
         job_targets = record.get("targets")
         if job_targets is None:
             job_targets = _extract_failed_targets(_record_text(record))
@@ -839,11 +1009,14 @@ def scan_stage(pr: int, round_no: int, source_run_id: str, wait_minutes: int) ->
     head_sha = pull["head"]["sha"]
     superseded: list[dict] = []
     cancelled: list[dict] = []
+    discovery: dict = {}
+    bad_statuses: list[dict] = []
+    gate_failure: dict | None = None
     if source_run_id:
         failed_jobs = _failed_from_run(GITHUB_REPO, source_run_id)
     else:
-        checks = _await_checks(GITHUB_REPO, head_sha, wait_minutes)
-        if checks is None:
+        ci_state = _await_ci(GITHUB_REPO, head_sha, wait_minutes)
+        if ci_state is None:
             comment(
                 pr,
                 "[Bot]: main2main fix: CI on the PR head has not finished yet (or has not "
@@ -852,7 +1025,38 @@ def scan_stage(pr: int, round_no: int, source_run_id: str, wait_minutes: int) ->
             )
             print(json.dumps({"ok": True, "has_fixables": False, "head_sha": head_sha}))
             return 0
+        checks, statuses = ci_state
         failed_jobs, superseded, cancelled = _split_failures(checks)
+        status_run_ids = _status_run_ids(statuses)
+        if not status_run_ids:
+            status_run_ids = _discover_pr_run_ids(GITHUB_REPO, pr, head_sha)
+            if status_run_ids:
+                print(
+                    f"[main2main-pr] no commit status linked a run; discovered run(s) "
+                    f"{', '.join(status_run_ids)} from the Actions runs API",
+                    file=sys.stderr,
+                )
+        status_jobs: list[dict] = []
+        for run_id in status_run_ids:
+            status_jobs.extend(_failed_from_run(GITHUB_REPO, run_id))
+        failed_jobs = _dedupe_jobs(failed_jobs + status_jobs)
+        bad_statuses = [
+            status
+            for status in statuses
+            if status.get("state") in ("failure", "error", "pending")
+        ]
+        gate_failure = _gate_failure(checks)
+        discovery = {
+            "suite_statuses": [
+                {
+                    "context": status.get("context", ""),
+                    "state": status.get("state", ""),
+                    "target_url": status.get("target_url", ""),
+                }
+                for status in statuses
+            ],
+            "status_runs": status_run_ids,
+        }
         if superseded:
             print(
                 f"[main2main-pr] {len(superseded)} superseded check(s) ignored "
@@ -912,7 +1116,9 @@ def scan_stage(pr: int, round_no: int, source_run_id: str, wait_minutes: int) ->
         )
         _write_scan_evidence(
             evidence,
-            _scan_document(pr, round_no, head_sha, pull["head"]["ref"], False, infra, unknown, notes),
+            _scan_document(
+                pr, round_no, head_sha, pull["head"]["ref"], False, infra, unknown, notes, **discovery
+            ),
             records,
             superseded,
             cancelled,
@@ -921,7 +1127,9 @@ def scan_stage(pr: int, round_no: int, source_run_id: str, wait_minutes: int) ->
         return 0
 
     if not content:
-        document = _scan_document(pr, round_no, head_sha, pull["head"]["ref"], False, infra, unknown, notes)
+        document = _scan_document(
+            pr, round_no, head_sha, pull["head"]["ref"], False, infra, unknown, notes, **discovery
+        )
         if unknown:
             body = [
                 "[Bot]: main2main fix: the log of "
@@ -959,7 +1167,47 @@ def scan_stage(pr: int, round_no: int, source_run_id: str, wait_minutes: int) ->
             comment(pr, "\n".join(body))
         elif not records:
             names = [str(check.get("name", "")) for check in superseded]
-            if cancelled:
+            if bad_statuses:
+                body = [
+                    "[Bot]: main2main fix: a CI suite status on the PR head is not green, but "
+                    "no actionable failed job was found for it:",
+                    "",
+                ]
+                body += [
+                    f"- `{status.get('context', '')}` = {status.get('state', '')}"
+                    + (
+                        f" ({status.get('target_url', '')})"
+                        if status.get("target_url")
+                        else ""
+                    )
+                    for status in bad_statuses
+                ]
+                body += [
+                    "",
+                    "This is not a green verdict. Check the suite run's jobs manually or "
+                    "re-invoke `/main2main --fix` once it finishes.",
+                ]
+                comment(pr, "\n".join(body))
+            elif gate_failure is not None:
+                output = gate_failure.get("output") or {}
+                gate_detail = " ".join(
+                    part
+                    for part in (
+                        str(output.get("title") or "").strip(),
+                        str(output.get("summary") or "").strip(),
+                    )
+                    if part
+                )
+                body = [
+                    "[Bot]: main2main fix: the `ci-gate` check failed, but no failing CI suite "
+                    "status was found. This is usually a non-CI gate condition (for example "
+                    "missing CODEOWNERS approval, a nightly-failure label, or a waiver), not a "
+                    "test failure — nothing to auto-fix.",
+                ]
+                if gate_detail:
+                    body += ["", gate_detail[:1500]]
+                comment(pr, "\n".join(body))
+            elif cancelled:
                 body = [
                     "[Bot]: main2main fix: no actionable failure — the check(s) below never "
                     "completed (every attempt was cancelled or replaced), so their state is not "
@@ -990,6 +1238,7 @@ def scan_stage(pr: int, round_no: int, source_run_id: str, wait_minutes: int) ->
 
     targets: list[str] = []
     precommit_failed = False
+    codeql_failed = False
     vllm_refs: list[str] = []
     for record in content:
         text = _record_text(record)
@@ -998,11 +1247,16 @@ def scan_stage(pr: int, round_no: int, source_run_id: str, wait_minutes: int) ->
         # guard and the evidence all read the same result.
         record["targets"] = _extract_failed_targets(text)
         targets.extend(record["targets"])
+        codeql_findings = _extract_codeql_findings(text)
+        if codeql_findings:
+            record["codeql_findings"] = codeql_findings
+            codeql_failed = True
         print(
             f"[main2main-pr] {record['name']}: {record['classification']} "
             f"(job log {record.get('bytes', 0)} byte(s), "
             f"{len(record.get('artifact_logs') or [])} artifact log(s)) "
-            f"-> {len(record['targets'])} target(s)",
+            f"-> {len(record['targets'])} target(s)"
+            + (f", codeql {len(codeql_findings)} finding(s)" if codeql_findings else ""),
             file=sys.stderr,
         )
         if not record["targets"] and _is_test_job(record["name"]):
@@ -1053,7 +1307,10 @@ def scan_stage(pr: int, round_no: int, source_run_id: str, wait_minutes: int) ->
         "no",
         "off",
     )
-    if (blind and agent_targets_disabled) or not (targets or precommit_failed or blind):
+    if (
+        (blind and agent_targets_disabled)
+        or not (targets or precommit_failed or codeql_failed or blind)
+    ):
         detail = blind or [record["name"] for record in content]
         body = [
             "[Bot]: main2main fix: the failing check(s) below run tests, but no pytest target "
@@ -1076,7 +1333,16 @@ def scan_stage(pr: int, round_no: int, source_run_id: str, wait_minutes: int) ->
         _write_scan_evidence(
             evidence,
             _scan_document(
-                pr, round_no, head_sha, pull["head"]["ref"], False, infra, unknown, notes, targets=targets
+                pr,
+                round_no,
+                head_sha,
+                pull["head"]["ref"],
+                False,
+                infra,
+                unknown,
+                notes,
+                targets=targets,
+                **discovery,
             ),
             records,
             superseded,
@@ -1098,6 +1364,7 @@ def scan_stage(pr: int, round_no: int, source_run_id: str, wait_minutes: int) ->
         digest=digest,
         targets=targets,
         precommit_failed=precommit_failed,
+        codeql_failed=codeql_failed,
         vllm_versions=vllm_versions,
         version_targets=version_targets,
         # Content test jobs the deterministic parser read 0 targets from:
@@ -1115,6 +1382,7 @@ def scan_stage(pr: int, round_no: int, source_run_id: str, wait_minutes: int) ->
             }
             for record in content
         ],
+        **discovery,
     )
     _write_scan_evidence(evidence, document, records, superseded, cancelled)
 
@@ -1128,6 +1396,8 @@ def scan_stage(pr: int, round_no: int, source_run_id: str, wait_minutes: int) ->
         )
     if precommit_failed:
         body += "; pre-commit"
+    if codeql_failed:
+        body += "; codeql"
     if infra:
         body += f"; {len(infra)} environmental failure(s) reported only"
     if unknown:

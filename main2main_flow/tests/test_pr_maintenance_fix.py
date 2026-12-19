@@ -319,29 +319,73 @@ def test_failed_from_checks_keeps_completed_failures_only():
     ]
 
 
-def test_failed_from_run_filters_to_the_chain_jobs(monkeypatch):
+def test_failed_from_run_reads_the_run_jobs_api(monkeypatch):
     def fake_gh(args, payload=None):
-        if args[0].endswith("/actions/runs/42"):
-            return {"head_sha": "mainsha"}
-        assert args[0].endswith("mainsha/check-runs?per_page=100")
-        # `_check_runs` paginates: gh returns one JSON document per page.
+        assert args[0] == (
+            "repos/vllm-project/vllm-ascend/actions/runs/42/jobs?per_page=100"
+        )
         assert args[1:] == ["--paginate", "--slurp"]
         return [
             {
-                "check_runs": [
-                    check("someone-elses-job", "failure", "41", "9"),
-                    check("main2main fix: write-back", "failure", "42", "10"),
-                    check("main2main fix: write-back", None, "42", "11", status="in_progress"),
-                    check("run", "failure", "42", "12"),
-                    check("910b-2 card-(part 1-1)", "failure", "42", "22"),
-                    check("cpu (part 1-1)", "success", "42", "23"),
+                "jobs": [
+                    {
+                        "name": "main2main fix: write-back",
+                        "status": "completed",
+                        "conclusion": "failure",
+                        "id": 10,
+                        "run_id": 42,
+                    },
+                    {
+                        "name": "main2main fix: write-back",
+                        "status": "in_progress",
+                        "conclusion": None,
+                        "id": 11,
+                        "run_id": 42,
+                    },
+                    {
+                        "name": "Publish suite status",
+                        "status": "completed",
+                        "conclusion": "failure",
+                        "id": 12,
+                        "run_id": 42,
+                    },
+                    {
+                        "name": "pre-commit",
+                        "status": "completed",
+                        "conclusion": "failure",
+                        "id": 13,
+                        "run_id": 42,
+                    },
+                    {
+                        "name": "codeql (python)",
+                        "status": "completed",
+                        "conclusion": "failure",
+                        "id": 14,
+                        "run_id": 42,
+                    },
+                    {
+                        "name": "910b-2 card-(part 1-1)",
+                        "status": "completed",
+                        "conclusion": "failure",
+                        "id": 22,
+                        "run_id": 42,
+                    },
+                    {
+                        "name": "cpu (part 1-1)",
+                        "status": "completed",
+                        "conclusion": "success",
+                        "id": 23,
+                        "run_id": 42,
+                    },
                 ]
             }
         ]
 
     monkeypatch.setattr(fix, "gh_json", fake_gh)
     assert fix._failed_from_run("vllm-project/vllm-ascend", "42") == [
-        {"name": "910b-2 card-(part 1-1)", "run_id": "42", "job_id": "22", "conclusion": "failure"}
+        {"name": "pre-commit", "run_id": "42", "job_id": "13", "conclusion": "failure"},
+        {"name": "codeql (python)", "run_id": "42", "job_id": "14", "conclusion": "failure"},
+        {"name": "910b-2 card-(part 1-1)", "run_id": "42", "job_id": "22", "conclusion": "failure"},
     ]
 
 
@@ -465,7 +509,7 @@ def test_scan_waits_and_reports_when_ci_is_still_running(monkeypatch, capsys):
     comments = []
     monkeypatch.setattr(fix, "gh_json", lambda args, payload=None: pull())
     monkeypatch.setattr(fix, "comment", lambda pr, body: comments.append(body))
-    monkeypatch.setattr(fix, "_await_checks", lambda repo, sha, minutes: None)
+    monkeypatch.setattr(fix, "_await_ci", lambda repo, sha, minutes: None)
 
     assert fix.scan_stage(7, 1, "", 10) == 0
     assert comments and "has not finished" in comments[0]
@@ -478,8 +522,7 @@ def test_scan_redirects_rebase_signatures(monkeypatch, tmp_path, capsys):
     monkeypatch.setattr(fix, "gh_json", lambda args, payload=None: pull())
     monkeypatch.setattr(fix, "comment", lambda pr, body: comments.append(body))
     monkeypatch.setattr(
-        fix, "_await_checks", lambda repo, sha, minutes: [check("prepare-csrc-cache", "failure", "1", "5")]
-    )
+        fix, "_await_ci", lambda repo, sha, minutes: ([check("prepare-csrc-cache", "failure", "1", "5")], []))
     monkeypatch.setattr(fix, "_list_artifacts", lambda repo, run_id: [])
     monkeypatch.setattr(monitor, "classify_log", lambda text: "rebase")
     monkeypatch.setattr(fix, "_download_job_log", lambda repo, job_id, dest: ("CONFLICT (content): merge conflict", ""))
@@ -494,7 +537,7 @@ def test_scan_reports_infra_only_failures(monkeypatch, tmp_path, capsys):
     comments = []
     monkeypatch.setattr(fix, "gh_json", lambda args, payload=None: pull())
     monkeypatch.setattr(fix, "comment", lambda pr, body: comments.append(body))
-    monkeypatch.setattr(fix, "_await_checks", lambda repo, sha, minutes: [check("runner-reset", "failure", "1", "6")])
+    monkeypatch.setattr(fix, "_await_ci", lambda repo, sha, minutes: ([check("runner-reset", "failure", "1", "6")], []))
     monkeypatch.setattr(fix, "_list_artifacts", lambda repo, run_id: [])
     monkeypatch.setattr(monitor, "classify_log", lambda text: "infra")
     monkeypatch.setattr(fix, "_download_job_log", lambda repo, job_id, dest: ("lost contact with the runner", ""))
@@ -518,9 +561,8 @@ def test_scan_reports_an_unreadable_log_as_unknown(monkeypatch, tmp_path, capsys
     monkeypatch.setattr(fix, "comment", lambda pr, body: comments.append(body))
     monkeypatch.setattr(
         fix,
-        "_await_checks",
-        lambda repo, sha, minutes: [check("cpu-ut (vllm@978ffa4)", "failure", "47834326521", "146708240393")],
-    )
+        "_await_ci",
+        lambda repo, sha, minutes: ([check("cpu-ut (vllm@978ffa4)", "failure", "47834326521", "146708240393")], []))
     monkeypatch.setattr(fix, "_list_artifacts", lambda repo, run_id: [])
     monkeypatch.setattr(fix, "_download_job_log", lambda repo, job_id, dest: ("", "attempt 1: exit 1: proxy refused"))
 
@@ -545,16 +587,15 @@ def test_scan_upgrades_an_unreadable_log_from_the_artifact(monkeypatch, tmp_path
     monkeypatch.setattr(fix, "comment", lambda pr, body: comments.append(body))
     monkeypatch.setattr(
         fix,
-        "_await_checks",
-        lambda repo, sha, minutes: [
+        "_await_ci",
+        lambda repo, sha, minutes: ([
             check(
                 "cpu-ut (vllm@978ffa43bafcb845155318edb792259d56d09106) / cpu-ut card-(part 1-1)",
                 "failure",
                 "47834326521",
                 "146708240393",
             )
-        ],
-    )
+        ], []))
     monkeypatch.setattr(fix, "_download_job_log", lambda repo, job_id, dest: ("", "proxy refused the redirect"))
     monkeypatch.setattr(
         fix,
@@ -603,16 +644,15 @@ def test_scan_parses_targets_from_the_artifact_of_a_content_job(monkeypatch, tmp
     monkeypatch.setattr(fix, "comment", lambda pr, body: None)
     monkeypatch.setattr(
         fix,
-        "_await_checks",
-        lambda repo, sha, minutes: [
+        "_await_ci",
+        lambda repo, sha, minutes: ([
             check(
                 "cpu-ut (vllm@978ffa43bafcb845155318edb792259d56d09106) / cpu-ut card-(part 1-1)",
                 "failure",
                 "47834326521",
                 "146708240393",
             )
-        ],
-    )
+        ], []))
     monkeypatch.setattr(
         fix,
         "_download_job_log",
@@ -663,9 +703,8 @@ def test_scan_reports_why_a_content_job_has_no_targets(monkeypatch, tmp_path, ca
     monkeypatch.setattr(fix, "comment", lambda pr, body: None)
     monkeypatch.setattr(
         fix,
-        "_await_checks",
-        lambda repo, sha, minutes: [check("cpu-ut (vllm@abc) / cpu-ut card-(part 1-1)", "failure", "10", "100")],
-    )
+        "_await_ci",
+        lambda repo, sha, minutes: ([check("cpu-ut (vllm@abc) / cpu-ut card-(part 1-1)", "failure", "10", "100")], []))
     monkeypatch.setattr(fix, "_list_artifacts", lambda repo, run_id: [])
     monkeypatch.setattr(
         fix,
@@ -690,12 +729,11 @@ def test_scan_keeps_artifact_bundles_of_different_runs_apart(monkeypatch, tmp_pa
     monkeypatch.setattr(fix, "comment", lambda pr, body: None)
     monkeypatch.setattr(
         fix,
-        "_await_checks",
-        lambda repo, sha, minutes: [
+        "_await_ci",
+        lambda repo, sha, minutes: ([
             check("cpu-ut (vllm@aaa)", "failure", "10", "100"),
             check("cpu-ut (vllm@bbb)", "failure", "20", "200"),
-        ],
-    )
+        ], []))
     logs = {"100": "FAILED tests/ut/one.py\n", "200": "FAILED tests/ut/two.py\n"}
     monkeypatch.setattr(fix, "_download_job_log", lambda repo, job_id, dest: (logs[job_id], ""))
     monkeypatch.setattr(
@@ -750,9 +788,8 @@ def _blind_check_scan(monkeypatch, tmp_path, comments, name="cpu-ut (vllm@abc) /
     monkeypatch.setattr(fix, "comment", lambda pr, body: comments.append(body))
     monkeypatch.setattr(
         fix,
-        "_await_checks",
-        lambda repo, sha, minutes: [check(name, "failure", "10", "100")],
-    )
+        "_await_ci",
+        lambda repo, sha, minutes: ([check(name, "failure", "10", "100")], []))
     monkeypatch.setattr(fix, "_list_artifacts", lambda repo, run_id: [])
     monkeypatch.setattr(
         fix,
@@ -811,6 +848,204 @@ def test_scan_still_refuses_content_without_targets_precommit_or_agent_extractab
     assert json.loads(capsys.readouterr().out)["has_fixables"] is False
 
 
+def test_scan_collects_jobs_from_suite_status_runs_alongside_head_checks(monkeypatch, tmp_path, capsys):
+    # Refactored vllm-ascend CI: PR CI runs are repository_dispatch runs on the
+    # default branch SHA; the PR head only carries commit statuses whose
+    # target_url points at the run.  Both the e2e tier run (pre-commit/codeql)
+    # and the main2main run (ut/e2e) must be scanned together.
+    monkeypatch.setattr(fix, "EVIDENCE_DIR", tmp_path)
+    comments = []
+    monkeypatch.setattr(fix, "gh_json", lambda args, payload=None: pull())
+    monkeypatch.setattr(fix, "comment", lambda pr, body: comments.append(body))
+    monkeypatch.setattr(
+        fix,
+        "_await_ci",
+        lambda repo, sha, minutes: (
+            [check("ci-gate", "failure", "1", "1")],
+            [
+                {
+                    "context": "ci-basic",
+                    "state": "success",
+                    "target_url": "https://github.com/o/r/actions/runs/50339846173",
+                },
+                {
+                    "context": "ci-e2e-main2main",
+                    "state": "failure",
+                    "target_url": "https://github.com/o/r/actions/runs/50340694137",
+                },
+            ],
+        ),
+    )
+    jobs = {
+        "50339846173": [
+            {"name": "pre-commit", "run_id": "50339846173", "job_id": "11", "conclusion": "failure"},
+            {"name": "codeql (python)", "run_id": "50339846173", "job_id": "12", "conclusion": "failure"},
+        ],
+        "50340694137": [
+            {
+                "name": "unit-test (vllm@99330f37) / cpu-ut card-(part 1-1)",
+                "run_id": "50340694137",
+                "job_id": "21",
+                "conclusion": "failure",
+            },
+            {
+                "name": "end-to-end-test (vllm@99330f37) / a3-4 card-(part 2-5)",
+                "run_id": "50340694137",
+                "job_id": "22",
+                "conclusion": "failure",
+            },
+        ],
+    }
+    monkeypatch.setattr(fix, "_failed_from_run", lambda repo, run_id: jobs.get(run_id, []))
+    logs = {
+        "11": "tests/ut/x.py:8: error: bad type  [arg-type]\n",
+        "12": "CodeQL finding (new): py/bind at vllm_ascend/foo.py:10 - bad\n",
+        "21": "FAILED tests/ut/test_x.py::test_a\n",
+        "22": "FAILED tests/e2e/foo.py::test_bar\n",
+    }
+    monkeypatch.setattr(fix, "_download_job_log", lambda repo, job_id, dest: (logs.get(job_id, ""), ""))
+    monkeypatch.setattr(fix, "_list_artifacts", lambda repo, run_id: [])
+
+    assert fix.scan_stage(7, 1, "", 10) == 0
+    assert json.loads(capsys.readouterr().out)["has_fixables"] is True
+    scan = json.loads((tmp_path / "scan.json").read_text(encoding="utf-8"))
+    assert scan["status_runs"] == ["50339846173", "50340694137"]
+    assert [status["context"] for status in scan["suite_statuses"]] == [
+        "ci-basic",
+        "ci-e2e-main2main",
+    ]
+    assert scan["precommit_failed"] is True
+    assert scan["codeql_failed"] is True
+    assert scan["targets"] == ["tests/ut/test_x.py::test_a", "tests/e2e/foo.py::test_bar"]
+    assert "codeql findings: vllm_ascend/foo.py" in scan["digest"]
+    assert comments and "4 failing check(s) to repair" in comments[0]
+    assert "pre-commit" in comments[0] and "codeql" in comments[0]
+
+
+def test_scan_does_not_call_a_failed_status_without_a_failed_job_green(monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(fix, "EVIDENCE_DIR", tmp_path)
+    comments = []
+    monkeypatch.setattr(fix, "gh_json", lambda args, payload=None: pull())
+    monkeypatch.setattr(fix, "comment", lambda pr, body: comments.append(body))
+    monkeypatch.setattr(
+        fix,
+        "_await_ci",
+        lambda repo, sha, minutes: (
+            [check("ci-gate", "failure", "1", "1")],
+            [
+                {
+                    "context": "ci-e2e-main2main",
+                    "state": "failure",
+                    "target_url": "https://github.com/o/r/actions/runs/99",
+                }
+            ],
+        ),
+    )
+    monkeypatch.setattr(fix, "_failed_from_run", lambda repo, run_id: [])
+
+    assert fix.scan_stage(7, 1, "", 10) == 0
+    assert comments and "not a green verdict" in comments[0]
+    scan = json.loads((tmp_path / "scan.json").read_text(encoding="utf-8"))
+    assert scan["has_fixables"] is False
+
+
+def test_scan_does_not_call_a_failed_ci_gate_with_green_suites_green(monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(fix, "EVIDENCE_DIR", tmp_path)
+    comments = []
+    monkeypatch.setattr(fix, "gh_json", lambda args, payload=None: pull())
+    monkeypatch.setattr(fix, "comment", lambda pr, body: comments.append(body))
+    gate = check("ci-gate", "failure", "1", "1")
+    gate["output"] = {"title": "CODEOWNERS approval gate failed", "summary": "missing approval"}
+    monkeypatch.setattr(
+        fix,
+        "_await_ci",
+        lambda repo, sha, minutes: (
+            [gate],
+            [
+                {
+                    "context": "ci-basic",
+                    "state": "success",
+                    "target_url": "https://github.com/o/r/actions/runs/1",
+                }
+            ],
+        ),
+    )
+    monkeypatch.setattr(fix, "_failed_from_run", lambda repo, run_id: [])
+
+    assert fix.scan_stage(7, 1, "", 10) == 0
+    assert comments and "ci-gate" in comments[0]
+    assert "CODEOWNERS approval gate failed" in comments[0]
+    assert "green" not in comments[0]
+    scan = json.loads((tmp_path / "scan.json").read_text(encoding="utf-8"))
+    assert scan["has_fixables"] is False
+
+
+def test_scan_allows_a_codeql_source_finding_without_a_pytest_target(monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(fix, "EVIDENCE_DIR", tmp_path)
+    monkeypatch.setattr(fix, "gh_json", lambda args, payload=None: pull())
+    monkeypatch.setattr(fix, "comment", lambda pr, body: None)
+    monkeypatch.setattr(
+        fix,
+        "_await_ci",
+        lambda repo, sha, minutes: ([check("codeql (python)", "failure", "10", "100")], []),
+    )
+    monkeypatch.setattr(fix, "_list_artifacts", lambda repo, run_id: [])
+    monkeypatch.setattr(
+        fix,
+        "_download_job_log",
+        lambda repo, job_id, dest: (
+            "CodeQL finding (new): py/x at vllm_ascend/foo.py:12 - bad\n",
+            "",
+        ),
+    )
+
+    assert fix.scan_stage(7, 1, "", 10) == 0
+    assert json.loads(capsys.readouterr().out)["has_fixables"] is True
+    scan = json.loads((tmp_path / "scan.json").read_text(encoding="utf-8"))
+    assert scan["codeql_failed"] is True
+    assert scan["targets"] == []
+    assert "codeql findings: vllm_ascend/foo.py" in scan["digest"]
+
+
+def test_await_ci_waits_for_pending_suite_statuses(monkeypatch):
+    checks = [check("ci-gate", "success", "1", "1")]
+    states = [{"state": "pending", "context": "ci-basic", "target_url": "https://x/actions/runs/10"}]
+    completed = [{"state": "success", "context": "ci-basic", "target_url": "https://x/actions/runs/10"}]
+    run_statuses = [{"status": "in_progress", "conclusion": None}, {"status": "completed", "conclusion": "success"}]
+    calls = {"statuses": 0, "run": 0}
+
+    monkeypatch.setattr(fix, "_check_runs", lambda repo, sha: checks)
+    def fake_statuses(repo, sha):
+        calls["statuses"] += 1
+        return states if calls["run"] == 0 else completed
+    monkeypatch.setattr(fix, "_commit_statuses", fake_statuses)
+    def fake_gh(args, payload=None):
+        calls["run"] += 1
+        return run_statuses.pop(0)
+    monkeypatch.setattr(fix, "gh_json", fake_gh)
+    monkeypatch.setattr(fix, "SCAN_POLL_SECONDS", 0)
+
+    result = fix._await_ci("repo", "abc", 1)
+    assert result == (checks, completed)
+
+
+def test_discover_pr_run_ids_falls_back_to_titled_runs(monkeypatch):
+    monkeypatch.setattr(
+        fix,
+        "gh_json",
+        lambda args, payload=None: {
+            "workflow_runs": [
+                {"id": 1, "display_title": "PR CI · main2main · PR #7", "head_sha": "mainsha"},
+                {"id": 2, "display_title": "PR CI · e2e · PR #8", "head_sha": "other"},
+                {"id": 3, "display_title": "unrelated", "head_sha": "abc"},
+            ]
+        },
+    )
+    monkeypatch.setattr(fix, "_artifact_head_sha", lambda repo, run_id: "abc" if run_id == "1" else "")
+
+    assert fix._discover_pr_run_ids("repo", 7, "abc") == ["1", "3"]
+
+
 def test_scan_routes_a_codeql_gate_failure_as_a_fixable_target(monkeypatch, tmp_path, capsys):
     # PR 26608's shape: the CodeQL gate is the ONLY failing check.  Its log
     # yields the flagged test file as a target, so the round is fixable and
@@ -824,9 +1059,8 @@ def test_scan_routes_a_codeql_gate_failure_as_a_fixable_target(monkeypatch, tmp_
     monkeypatch.setattr(fix, "comment", lambda pr, body: comments.append(body))
     monkeypatch.setattr(
         fix,
-        "_await_checks",
-        lambda repo, sha, minutes: [check("CodeQL gate", "failure", "10", "100")],
-    )
+        "_await_ci",
+        lambda repo, sha, minutes: ([check("CodeQL gate", "failure", "10", "100")], []))
     monkeypatch.setattr(fix, "_list_artifacts", lambda repo, run_id: [])
     monkeypatch.setattr(
         fix,
@@ -855,7 +1089,7 @@ def test_scan_does_not_call_a_cancelled_only_head_green(monkeypatch, tmp_path, c
     comments = []
     monkeypatch.setattr(fix, "gh_json", lambda args, payload=None: pull())
     monkeypatch.setattr(fix, "comment", lambda pr, body: comments.append(body))
-    monkeypatch.setattr(fix, "_await_checks", lambda repo, sha, minutes: [check("e2e", "cancelled", "30", "300")])
+    monkeypatch.setattr(fix, "_await_ci", lambda repo, sha, minutes: ([check("e2e", "cancelled", "30", "300")], []))
 
     assert fix.scan_stage(7, 1, "", 10) == 0
     assert comments and "not a green verdict" in comments[0]
@@ -871,9 +1105,8 @@ def test_scan_reports_a_superseded_failure_without_calling_it_green(monkeypatch,
     monkeypatch.setattr(fix, "comment", lambda pr, body: comments.append(body))
     monkeypatch.setattr(
         fix,
-        "_await_checks",
-        lambda repo, sha, minutes: [check("e2e", "failure", "10", "100"), check("e2e", "success", "20", "200")],
-    )
+        "_await_ci",
+        lambda repo, sha, minutes: ([check("e2e", "failure", "10", "100"), check("e2e", "success", "20", "200")], []))
 
     assert fix.scan_stage(7, 1, "", 10) == 0
     assert comments and "replaced by a newer run" in comments[0]
@@ -888,8 +1121,7 @@ def test_scan_allows_a_precommit_only_fix_without_targets(monkeypatch, tmp_path,
     monkeypatch.setattr(fix, "gh_json", lambda args, payload=None: pull())
     monkeypatch.setattr(fix, "comment", lambda pr, body: None)
     monkeypatch.setattr(
-        fix, "_await_checks", lambda repo, sha, minutes: [check("E2E / pre-commit", "failure", "11", "21")]
-    )
+        fix, "_await_ci", lambda repo, sha, minutes: ([check("E2E / pre-commit", "failure", "11", "21")], []))
     monkeypatch.setattr(fix, "_list_artifacts", lambda repo, run_id: [])
     monkeypatch.setattr(
         fix, "_download_job_log", lambda repo, job_id, dest: ("tests/ut/x.py:8: error: bad type  [arg-type]\n", "")
@@ -917,7 +1149,7 @@ def test_scan_declares_green_ci(monkeypatch, tmp_path, capsys):
     comments = []
     monkeypatch.setattr(fix, "gh_json", lambda args, payload=None: pull())
     monkeypatch.setattr(fix, "comment", lambda pr, body: comments.append(body))
-    monkeypatch.setattr(fix, "_await_checks", lambda repo, sha, minutes: [check("pre-commit", "success", "1", "7")])
+    monkeypatch.setattr(fix, "_await_ci", lambda repo, sha, minutes: ([check("pre-commit", "success", "1", "7")], []))
 
     assert fix.scan_stage(7, 1, "", 10) == 0
     assert comments and "green" in comments[0]
@@ -937,14 +1169,13 @@ def test_scan_collects_targets_versions_and_per_target_logs(monkeypatch, tmp_pat
     monkeypatch.setattr(fix, "comment", lambda pr, body: comments.append(body))
     monkeypatch.setattr(
         fix,
-        "_await_checks",
-        lambda repo, sha, minutes: [
+        "_await_ci",
+        lambda repo, sha, minutes: ([
             check("ci-gate", "failure", "1", "1"),
             check("pre-commit", "failure", "11", "21"),
             check("310p-2 card-(part 1-1)", "failure", "12", "22"),
             check("still-running", "failure", "12", "23", status="in_progress"),
-        ],
-    )
+        ], []))
     monkeypatch.setattr(monitor, "classify_log", lambda text: "content")
     monkeypatch.setattr(fix, "_download_job_log", lambda repo, job_id, dest: (logs.get(job_id, ""), ""))
 
