@@ -41,13 +41,21 @@ def review_state(head="a" * 40, findings=None):
     return {"head": head, "findings": findings or []}
 
 
-def e2e_status(state="failure", updated_at="2026-12-21T00:00:00Z"):
+def suite_status(context, state="failure", updated_at="2026-12-21T00:00:00Z"):
     return {
-        "context": "ci-e2e-main2main",
+        "context": context,
         "state": state,
         "updated_at": updated_at,
         "target_url": "https://github.com/o/r/actions/runs/42/job/1",
     }
+
+
+def e2e_status(state="failure", updated_at="2026-12-21T00:00:00Z"):
+    return suite_status("ci-e2e-main2main", state, updated_at)
+
+
+def basic_status(state="failure", updated_at="2026-12-21T00:00:00Z"):
+    return suite_status("ci-basic", state, updated_at)
 
 
 # --- Review state parsing ---
@@ -127,6 +135,7 @@ def test_choose_action_conflict_requests_rebase():
     assert decision["command"] == "/pr main2main --rebase"
 
 
+@pytest.mark.parametrize("context", ["ci-basic", "ci-e2e-main2main"])
 @pytest.mark.parametrize(
     ("failure_kind", "action", "command"),
     [
@@ -135,22 +144,48 @@ def test_choose_action_conflict_requests_rebase():
         ("rebase", "rebase", "/pr main2main --rebase"),
     ],
 )
-def test_choose_action_routes_e2e_failure(failure_kind, action, command):
+def test_choose_action_routes_suite_failure(context, failure_kind, action, command):
     statuses = {
         "ai-review": {"context": "ai-review", "state": "success"},
-        "ci-e2e-main2main": e2e_status(),
+        context: suite_status(context),
     }
     decision = patrol.choose_action(pull(), statuses, [], failure_kind=failure_kind)
     assert decision["action"] == action
     assert decision["command"] == command
+    assert context in decision["reason"]
 
 
-def test_choose_action_unknown_e2e_failure_does_nothing():
+@pytest.mark.parametrize("context", ["ci-basic", "ci-e2e-main2main"])
+def test_choose_action_unknown_suite_failure_does_nothing(context):
     statuses = {
         "ai-review": {"context": "ai-review", "state": "success"},
-        "ci-e2e-main2main": e2e_status(),
+        context: suite_status(context),
     }
-    assert patrol.choose_action(pull(), statuses, [], failure_kind="")["action"] == ""
+    decision = patrol.choose_action(pull(), statuses, [], failure_kind="")
+    assert decision["action"] == ""
+    assert context in decision["reason"]
+
+
+def test_choose_action_ci_basic_failure_beats_existing_ci_run_marker():
+    head = "a" * 40
+    comments = [{"body": f"/ci run\n\n{patrol._marker(head, 'ci-run')}"}]
+    statuses = {
+        "ai-review": {"context": "ai-review", "state": "success"},
+        "ci-basic": basic_status(),
+    }
+    decision = patrol.choose_action(pull(), statuses, comments, failure_kind="fix")
+    assert decision["action"] == "fix"
+    assert decision["command"] == "/pr main2main --fix"
+
+
+def test_choose_action_ci_basic_fix_is_deduped_by_head():
+    head = "a" * 40
+    comments = [{"body": f"/pr main2main --fix\n\n{patrol._marker(head, 'fix')}"}]
+    statuses = {
+        "ai-review": {"context": "ai-review", "state": "success"},
+        "ci-basic": basic_status(),
+    }
+    assert patrol.choose_action(pull(), statuses, comments, failure_kind="fix")["action"] == ""
 
 
 def test_choose_action_ci_run_after_review_cleared():
@@ -239,7 +274,7 @@ class _Monitor:
         (["infra", "content"], "fix"),
     ],
 )
-def test_classify_e2e_failure(monkeypatch, tmp_path, classes, expected):
+def test_classify_suite_failures(monkeypatch, tmp_path, classes, expected):
     jobs = [
         {"name": f"job{i}", "job_id": str(i), "run_id": "42", "conclusion": "failure"}
         for i in range(len(classes))
@@ -247,8 +282,34 @@ def test_classify_e2e_failure(monkeypatch, tmp_path, classes, expected):
     monkeypatch.setattr(patrol.fix, "_failed_from_run", lambda repo, rid: jobs)
     monkeypatch.setattr(patrol.fix, "_download_job_log", lambda repo, job_id, dest: ("log", ""))
     monkeypatch.setattr(patrol.fix, "_monitor", lambda: _Monitor(classes))
-    status = e2e_status()
-    assert patrol.classify_e2e_failure(7, "a" * 40, status) == expected
+    assert patrol.classify_suite_failures(7, "a" * 40, [basic_status()]) == expected
+
+
+def test_run_patrol_routes_ci_basic_failure_to_fix(monkeypatch, capsys):
+    pr_pull = pull()
+    monkeypatch.setattr(patrol, "latest_open_pr", lambda: pr_pull)
+    monkeypatch.setattr(patrol, "issue_comments", lambda pr: [])
+    monkeypatch.setattr(
+        patrol.fix, "_commit_statuses",
+        lambda repo, sha: [
+            {"context": "ai-review", "state": "success"},
+            basic_status(),
+        ],
+    )
+    monkeypatch.setattr(patrol, "busy_reason", lambda p, s: "")
+    classified = []
+    monkeypatch.setattr(
+        patrol, "classify_suite_failures",
+        lambda pr, sha, statuses: classified.append(statuses) or "fix",
+    )
+    posted = []
+    monkeypatch.setattr(patrol, "post_command", lambda *a, **kw: posted.append((a, kw)))
+
+    assert patrol.run_patrol() == 0
+    assert classified and classified[0][0]["context"] == "ci-basic"
+    assert posted and posted[0][0][1] == "/pr main2main --fix"
+    payload = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert payload["action"] == "fix"
 
 
 def test_run_patrol_posts_command_and_prints_json(monkeypatch, capsys):

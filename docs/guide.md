@@ -493,7 +493,7 @@ flowchart TD
     D -- 是 --> E["评论 /pr main2main --resolve-review"]
     D -- 否 --> F{"mergeable_state = dirty（冲突）?"}
     F -- 是 --> G["评论 /pr main2main --rebase"]
-    F -- 否 --> H{"ci-e2e-main2main commit status 失败?"}
+    F -- 否 --> H{"ci-basic / ci-e2e-main2main commit status 失败?"}
     H -- 是 --> I{"失败 job 日志分类<br/>（复用 pr_ci_monitor.classify_log）"}
     I -- "infra / 非代码问题" --> J["评论 /ci rerun"]
     I -- "content / code" --> K["评论 /pr main2main --fix"]
@@ -521,7 +521,7 @@ flowchart LR
 - **Busy 检测**：当前 head 上 `ai-review` / `ci-basic` / `ci-e2e` / `ci-e2e-a5` / `ci-e2e-main2main` status 为 `pending`，或对应 Actions run 处于 queued/in_progress，或 `pushed_recently`（15 分钟），任一成立本轮跳过；查询 `pr_main2main_command.yml` 的运行需要 workflow 的 `run-name` 带 `PR #<n>`，并排除 patrol 自身 `GITHUB_RUN_ID`。
 - **去重**：patrol 评论在首行命令后附隐藏标记 `<!-- main2main-patrol head=<sha> action=<action> [key=<attempt>] -->`。同一 head + 同一 action 不重复评论；`/ci rerun` 的 key 带失败尝试标识（如 status `updated_at`），新的失败尝试允许下一轮再次 rerun；`--fix`/`--rebase`/`--resolve-review` 产生新 head 后允许再次触发。
 - **AI review 门禁**：初始 PR 由 `push_to_github` 打 `main2main` + `ai-review` label 并评论 `/review`；patrol 发现当前 head 有 open finding 评论 `--resolve-review`，`--resolve-review` 只请求重新验证 finding、不自动 `/ci run`；无 open finding 后 patrol 评论 `/ci run` 并写入持久 `review-cleared` 标记（后续新 head 不重复要求 AI review，符合“只对初始 PR 做 AI review”）。
-- **e2e 失败分类**：只针对当前 head 的 `ci-e2e-main2main` 失败 status；拉取失败 job 日志用 `classify_log` 分类——全是 `infra` → `/ci rerun`；有 `content` → `--fix`；有 `rebase`/`csrc` → `--rebase`；有 `unknown` 或证据不足 → 不操作。`--fix` 后新 head 再次失败可在下一轮再次触发 `--fix`。
+- **CI 失败分类**：针对当前 head 的 `ci-basic` / `ci-e2e-main2main` 失败 status（轻量层 pre-commit/mypy 失败会让 `ci-e2e-main2main` 根本不运行）；拉取失败 job 日志用 `classify_log` 分类——全是 `infra` → `/ci rerun`；有 `content` → `--fix`；有 `rebase`/`csrc` → `--rebase`；有 `unknown` 或证据不足 → 不操作。`--fix` 后新 head 再次失败可在下一轮再次触发 `--fix`；失败处理优先于 `/ci run` 的显式 `ci-run` marker，`--fix` 只按 `head + fix` 去重。
 - **资格**：只处理 author=`submitter-dev`、label=`main2main`、head 在 `submitter-dev/vllm-ascend` 的最新 open PR；个人 PR 一律拒绝。
 - **rebase**：复用 `baseline_rebase.rebase_baseline(strict=True, allow_ai=True)` 的 pin/`.github/` marker/语法守卫；`use_fresh`（会丢掉适配 commit）一律回滚并报失败，绝不让 PR 分支被重置成上游。成功后 `--force-with-lease` 推送并评论 `/ci run` 重新触发 CI（`pr_test.yaml` 不监听 `synchronize`，也不再监听 `labeled`）。
 - **resolve-review**：先 `pre_rebase`（纯冲突/无 finding 也能 rebase-only push），再收集 AI review 状态评论里的 open findings + 未解决的人类 review thread，跑一轮 agent 改代码；`.github/` 与工具配置在 agent 前后用 `ci_config_guard` 快照/回滚（只丢 CI 改动，代码改动保留），无改动不推送；推送前过共享 ruff gate（自动修复并随 agent commit 提交，真实错误阻断推送）；推送后逐条回复并 resolve 已修 thread、评论 `/review` 请求 AI review 复验（无 `ai-review` label 时先补 label），**不评论 `/ci run`**（等 patrol 确认无 finding 后评论）。

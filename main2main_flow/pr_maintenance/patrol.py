@@ -12,9 +12,9 @@ rebase/fix/resolve-review work.  Deterministic guards run first:
   failure can be retried on a later patrol).
 
 Then the fixed precedence is: open AI-review finding -> conflict -> failed
-``ci-e2e-main2main`` (infra -> ``/ci rerun``, content -> ``--fix``,
-rebase/csrc -> ``--rebase``, unreadable logs -> no action) -> AI review
-cleared with no main2main CI yet -> ``/ci run``.
+``ci-basic`` / ``ci-e2e-main2main`` (infra -> ``/ci rerun``, content ->
+``--fix``, rebase/csrc -> ``--rebase``, unreadable logs -> no action) -> AI
+review cleared with no main2main CI yet -> ``/ci run``.
 """
 
 from __future__ import annotations
@@ -43,6 +43,11 @@ from .policy import (
 )
 
 E2E_MAIN2MAIN_CONTEXT = "ci-e2e-main2main"
+BASIC_CONTEXT = "ci-basic"
+# PR-CI suite statuses whose failure should be classified into an action.  The
+# lightweight tier (ci-basic: pre-commit / codeql) fails before the dual-vLLM
+# ci-e2e-main2main suite even starts; both are actionable.
+FAILURE_STATUS_CONTEXTS = (BASIC_CONTEXT, E2E_MAIN2MAIN_CONTEXT)
 BUSY_STATUS_CONTEXTS = (
     "ai-review",
     "ci-basic",
@@ -181,17 +186,18 @@ def _attempt_key(status: dict) -> str:
     return raw[:64] or "default"
 
 
-def classify_e2e_failure(pr: int, head_sha: str, status: dict) -> str:
-    """Classify failed ``ci-e2e-main2main`` jobs into patrol action kinds.
+def classify_suite_failures(pr: int, head_sha: str, statuses: list[dict]) -> str:
+    """Classify failed PR-CI suite jobs into patrol action kinds.
 
     Returns ``"rerun"`` (all readable failures are infra), ``"fix"`` (any
     content failure), ``"rebase"`` (a rebase/csrc signature exists), or ``""``
     when the evidence is unavailable/ambiguous and the patrol must not act.
     """
     run_ids: list[str] = []
-    run_id = fix._parse_run_id(status.get("target_url", ""))
-    if run_id:
-        run_ids.append(run_id)
+    for status in statuses:
+        run_id = fix._parse_run_id(status.get("target_url", ""))
+        if run_id and run_id not in run_ids:
+            run_ids.append(run_id)
     if not run_ids:
         run_ids = fix._discover_pr_run_ids(GITHUB_REPO, pr, head_sha)
     jobs: list[dict] = []
@@ -270,16 +276,21 @@ def choose_action(
             "reason": "PR is conflicting",
             "key": "",
         }
-    e2e = statuses.get(E2E_MAIN2MAIN_CONTEXT) or {}
-    if e2e.get("state") in ("failure", "error"):
+    failed_suites = [
+        (context, statuses.get(context) or {})
+        for context in FAILURE_STATUS_CONTEXTS
+        if (statuses.get(context) or {}).get("state") in ("failure", "error")
+    ]
+    if failed_suites:
+        context, status = failed_suites[0]
         if failure_kind == "rerun":
-            key = _attempt_key(e2e)
+            key = _attempt_key(status)
             if has_marker(comments, head, "ci-rerun", key):
                 return _none("ci rerun already requested for this failure")
             return {
                 "action": "ci-rerun",
                 "command": "/ci rerun",
-                "reason": "ci-e2e-main2main failures are infra/non-code",
+                "reason": f"{context} failures are infra/non-code",
                 "key": key,
             }
         if failure_kind == "fix":
@@ -288,7 +299,7 @@ def choose_action(
             return {
                 "action": "fix",
                 "command": "/pr main2main --fix",
-                "reason": "ci-e2e-main2main has content failures",
+                "reason": f"{context} has content failures",
                 "key": "",
             }
         if failure_kind == "rebase":
@@ -297,10 +308,11 @@ def choose_action(
             return {
                 "action": "rebase",
                 "command": "/pr main2main --rebase",
-                "reason": "ci-e2e-main2main carries a rebase/csrc signature",
+                "reason": f"{context} carries a rebase/csrc signature",
                 "key": "",
             }
-        return _none("ci-e2e-main2main failed; failure classification unavailable")
+        return _none(f"{context} failed; failure classification unavailable")
+    e2e = statuses.get(E2E_MAIN2MAIN_CONTEXT) or {}
     if e2e.get("state") == "success":
         return _none("ci-e2e-main2main already passed")
     if e2e.get("state") == "pending":
@@ -334,11 +346,15 @@ def run_patrol() -> int:
     }
     busy = busy_reason(pull, statuses)
     failure_kind = ""
-    e2e = statuses.get(E2E_MAIN2MAIN_CONTEXT) or {}
-    if not busy and e2e.get("state") in ("failure", "error"):
+    failed_suites = [
+        statuses.get(context) or {}
+        for context in FAILURE_STATUS_CONTEXTS
+        if (statuses.get(context) or {}).get("state") in ("failure", "error")
+    ]
+    if not busy and failed_suites:
         state = parse_review_state(comments)
         if not _open_findings(pull, state) and not is_conflicting(pull):
-            failure_kind = classify_e2e_failure(pr, head_sha, e2e)
+            failure_kind = classify_suite_failures(pr, head_sha, failed_suites)
     decision = choose_action(pull, statuses, comments, busy, failure_kind)
     action = decision.get("action") or ""
     command = decision.get("command") or ""
