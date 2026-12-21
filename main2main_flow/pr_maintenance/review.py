@@ -388,13 +388,11 @@ def resolve_review(pr: int, workspace: Path, findings: tuple[str, ...], actor: s
         )
 
     # The fix survives the daily rebuild only through the baseline ref.
-    baseline_updated, baseline_note = update_baseline_if_current(workspace)
+    _, baseline_note = update_baseline_if_current(workspace)
     print(f"[main2main-pr] baseline: {baseline_note}", file=sys.stderr)
 
     # Do NOT comment /ci run here: the patrol requests CI only after the
     # re-review has no open findings.  publish_review_outcome re-requests
     # validation of the fixed findings, which clears the board for that.
     publish_review_outcome(pr, open_findings, threads, load_resolution(), new_sha, actor)
-    if baseline_updated:
-        comment(pr, f"[Bot]: main2main baseline {baseline_note}.")
     return 0

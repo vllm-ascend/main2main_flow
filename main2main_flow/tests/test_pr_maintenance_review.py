@@ -239,7 +239,7 @@ def test_resolve_review_pushes_then_publishes_without_restarting_ci(monkeypatch,
     assert order == ["push", "baseline", "publish"]
 
 
-def test_resolve_review_announces_a_baseline_write_back(monkeypatch, tmp_path):
+def test_resolve_review_does_not_post_a_separate_baseline_comment(monkeypatch, tmp_path):
     comments = []
     monkeypatch.setattr(review, "gh_json", lambda *args, **kwargs: pull())
     monkeypatch.setattr(review, "prepare_workspace", lambda ws, payload: "abc123")
@@ -261,9 +261,9 @@ def test_resolve_review_announces_a_baseline_write_back(monkeypatch, tmp_path):
     monkeypatch.setattr(review, "AGENT_SUMMARY_FILE", tmp_path / "guide.json")
 
     assert review.resolve_review(7, tmp_path / "ws", (), "alice") == 0
-    assert comments
-    assert "baseline" in comments[0]
-    assert "next daily run" in comments[0]
+    # The review outcome (/review) is the only top-level comment; baseline
+    # updates stay on the job log instead of adding a second PR comment.
+    assert comments == []
 
 
 def test_resolve_review_pushes_nothing_when_the_agent_changes_nothing(monkeypatch, tmp_path):
