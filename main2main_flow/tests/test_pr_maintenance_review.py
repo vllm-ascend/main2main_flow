@@ -165,8 +165,6 @@ def test_publish_review_outcome_replies_and_resolves(monkeypatch):
     monkeypatch.setattr(review, "resolve_thread", lambda tid: calls.append(("resolve", tid)))
     monkeypatch.setattr(review, "comment", lambda pr, body: calls.append(("comment", body)))
     monkeypatch.setattr(review, "add_label", lambda pr, label: calls.append(("label", label)))
-    monkeypatch.setattr(review, "read_allowlist", lambda: {"maintainer"})
-    monkeypatch.setattr(review, "gh_json", lambda *args, **kwargs: {"login": "maintainer"})
     monkeypatch.setattr(review, "ai_review_enabled", lambda pr: True)
 
     findings = [{"id": "F001", "comment_id": 11}]
@@ -183,12 +181,7 @@ def test_publish_review_outcome_replies_and_resolves(monkeypatch):
     assert ("reply", 11) in calls
     assert ("reply", 12) in calls
     assert ("resolve", "PRRT_1") in calls
-    assert any(kind == "comment" and body.startswith("/ai-review F001") for kind, body in calls)
-
-    del calls[:]
-    monkeypatch.setattr(review, "read_allowlist", lambda: set())
-    review.publish_review_outcome(1, findings, threads, resolution, "deadbeef", "alice")
-    assert any(kind == "comment" and body.startswith("@alice") for kind, body in calls)
+    assert any(kind == "comment" and body.startswith("/review") for kind, body in calls)
 
 
 def test_publish_review_outcome_adds_the_label_when_disabled(monkeypatch):
@@ -197,14 +190,12 @@ def test_publish_review_outcome_adds_the_label_when_disabled(monkeypatch):
     monkeypatch.setattr(review, "resolve_thread", lambda tid: None)
     monkeypatch.setattr(review, "comment", lambda pr, body: calls.append(("comment", body)))
     monkeypatch.setattr(review, "add_label", lambda pr, label: calls.append(("label", label)))
-    monkeypatch.setattr(review, "read_allowlist", lambda: {"maintainer"})
-    monkeypatch.setattr(review, "gh_json", lambda *args, **kwargs: {"login": "maintainer"})
     monkeypatch.setattr(review, "ai_review_enabled", lambda pr: False)
 
-    review.publish_review_outcome(1, [{"id": "F001"}], [], {"items": []}, "deadbeef", "alice")
+    review.publish_review_outcome(1, [{"id": "F001"}], [], {"items": [], "summary": "fixed"}, "deadbeef", "alice")
 
     assert ("label", policy.AI_REVIEW_LABEL) in calls
-    assert any(kind == "comment" and "re-requested" in body for kind, body in calls)
+    assert any(kind == "comment" and body.startswith("/review") for kind, body in calls)
 
 
 # --- resolve_review orchestration ---

@@ -314,23 +314,3 @@ def ai_review_enabled(pr: int) -> bool:
     """Return whether the PR currently carries the ``ai-review`` label."""
     pull = gh_json([f"repos/{GITHUB_REPO}/pulls/{pr}"]) or {}
     return AI_REVIEW_LABEL in {label["name"] for label in pull.get("labels", [])}
-
-
-def read_allowlist() -> set[str]:
-    """Read the AI review allowlist from main."""
-    try:
-        raw = subprocess.run(
-            [
-                "gh",
-                "api",
-                "-H",
-                "Accept: application/vnd.github.raw",
-                f"repos/{GITHUB_REPO}/contents/.github/agent-review/allowlist.txt?ref=main",
-            ],
-            capture_output=True,
-            text=True,
-            check=True,
-        ).stdout
-    except (subprocess.CalledProcessError, OSError):
-        return set()
-    return {user for line in raw.splitlines() if (user := line.split("#", 1)[0].strip())}

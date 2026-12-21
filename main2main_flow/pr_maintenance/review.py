@@ -44,7 +44,6 @@ from .github import (
     comment,
     gh_json,
     human_threads,
-    read_allowlist,
     reply_to_comment,
     resolve_thread,
 )
@@ -106,28 +105,16 @@ def publish_review_outcome(
 
     summary = resolution.get("summary", "")
     ids = [finding["id"] for finding in findings if finding.get("id")]
-    allowlist = read_allowlist()
-    token_owner = (gh_json(["user"]) or {}).get("login", "")
-    if ids and token_owner in allowlist:
-        if ai_review_enabled(pr):
-            body = f"/ai-review {' '.join(ids)} fixed in {new_sha}"
-            if summary:
-                body += f"\n\n{summary}"
-            comment(pr, body)
-        else:
-            # The comment form needs the label; adding it starts a full review.
+    if ids or threads:
+        # vllm-ascend removed the AI-review allowlist, so the bot can directly
+        # request the next review round with /review (which requires the
+        # passive ai-review label).
+        if not ai_review_enabled(pr):
             add_label(pr, AI_REVIEW_LABEL)
-            note = f"[Bot]: AI review re-requested on `{new_sha}`."
-            if summary:
-                note += f"\n\n{summary}"
-            comment(pr, note)
-    elif ids:
-        mention = f"@{actor} " if actor else ""
-        comment(
-            pr,
-            f"{mention}fixes were pushed in `{new_sha}`. The service token is not on the AI review "
-            f"allowlist, so run `/ai-review {' '.join(ids)} fixed in {new_sha}` to re-validate.",
-        )
+        body = "/review"
+        if summary:
+            body += f"\n\n{summary}"
+        comment(pr, body)
     elif summary:
         comment(pr, summary)
     elif not items:
