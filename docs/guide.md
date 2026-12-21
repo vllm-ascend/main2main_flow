@@ -116,7 +116,7 @@ SKIP_AI_ANALYSIS=true kickoff \
 | `HEAD_FORK` | 推送目标 fork 仓库（默认 `vllm-ascend-ci/vllm-ascend`） | — |
 | `GH_TOKEN` | GitHub PAT（CI 推送与 PR 创建必需） | — |
 | `PR_LABELS` | PR 标签，逗号分隔（默认 `main2main`） | `main2main` |
-| `PR_DRAFT` | 是否创建 draft PR（默认 `true`） | `true` |
+| `PR_DRAFT` | 是否创建 draft PR（默认 `false`，正常创建 open PR；设 `true` 可切回 draft） | `false` |
 | `MAIN2MAIN_MODEL` | opencode 模型。按角色覆盖：`MAIN2MAIN_MODEL_ADAPT`、`MAIN2MAIN_MODEL_FIX`、`MAIN2MAIN_MODEL_REVIEW` | `deepseek/deepseek-flash` |
 | `MAIN2MAIN_TIMEOUT_MIN` | opencode 总超时分钟（默认 30） | `30` |
 | `MAIN2MAIN_STALE_SEC` | opencode 输出静默超时秒（默认 300） | `300` |
@@ -434,11 +434,11 @@ push 之前把本 run 的适配经验沉淀回 vllm-report 的 lessons（clone �
 3. 应用 patch（若需），跑 `format.sh`，`git commit`（已有分支则 `--amend --no-edit`，把 format 修复合进现有 commit）
 4. 推送到 fork 仓库（`HEAD_FORK`，默认 `vllm-ascend-ci/vllm-ascend`），`--force-with-lease`
 5. 最后的安全网：`_git_push` 若检测到 `original_ascend_ref..HEAD` 多于 1 个 commit，会再次 force-squash 成单个 commit
-6. `gh pr create` 创建 draft PR（最多重试 5 次），body 取自 `final_summary.md`
+6. `gh pr create` 创建非 draft PR（默认；`PR_DRAFT=true` 可创建 draft，最多重试 5 次），body 取自 `final_summary.md`
 7. 添加 PR labels（默认 `main2main`，并确保加入 `ai-review`），确认 label 生效后评论 `/review`（初始 PR 先跑 AI review，不直接 `/ci run`；`pr_test.yaml` 不监听 `labeled`，只打 label 不会启动任何 workflow；label 或 `/review` 评论失败在 baseline 回写后 fail-loud）
-8. 关闭旧的 main2main auto PR（按 title pattern 匹配）——**只关仍是 draft 的**；已点 Ready for review（`isDraft == false`）的旧 PR 视为准备合入的合入候选，保留不动、只打日志
+8. 清理旧的 main2main auto PR（按 title pattern 匹配）——保留前 1 个旧 PR（PR number 最大的一条），更旧的 open PR 一律关闭并评论指向新 PR；不再按 draft 状态判断是否保留
 9. 推送 `main2main_baseline` ref 到 fork，供下次增量运行
-10. 清理旧的 `main2main_auto_*` 分支（保留最新 N 个，`MAIN2MAIN_KEEP_BRANCHES` 默认 3）；Ready 状态 PR 的 head 分支无论多旧都保留（保护查询失败则整轮跳过清理，宁可不清也不误删合入候选的分支）
+10. 清理旧的 `main2main_auto_*` 分支（保留最新 N 个，`MAIN2MAIN_KEEP_BRANCHES` 默认 3）；所有 open main2main PR 的 head 分支无论多旧都保留（保护查询失败则整轮跳过清理，宁可不清也不误删 open PR 的分支）
 
 **输出**：GitHub PR URL（打印到 stdout 并写入 `/tmp/main2main/pr_url.txt`）
 

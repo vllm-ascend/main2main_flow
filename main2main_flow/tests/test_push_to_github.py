@@ -322,11 +322,32 @@ def test_flow_push_defaults_to_github_repo(monkeypatch) -> None:
     monkeypatch.setenv("PUSH_TO_GITHUB", "true")
     monkeypatch.setenv("GITHUB_REPO", "org/issues-repo")
     monkeypatch.delenv("PR_REPO", raising=False)
+    monkeypatch.delenv("PR_DRAFT", raising=False)
     monkeypatch.setattr(flow_mod, "push_and_create_pr",
                         fake_push_and_create_pr)
     f = flow_mod.Main2MainFlow()
     f.push_to_github()
     assert captured["github_repo"] == "org/issues-repo"
+    assert captured["draft"] is False
+
+
+def test_flow_push_pr_draft_env_still_allows_draft(monkeypatch) -> None:
+    captured: dict = {}
+
+    def fake_push_and_create_pr(**kwargs):
+        captured.update(kwargs)
+        return ""
+
+    from main2main_flow import flow as flow_mod
+    monkeypatch.setenv("PUSH_TO_GITHUB", "true")
+    monkeypatch.setenv("GITHUB_REPO", "org/issues-repo")
+    monkeypatch.delenv("PR_REPO", raising=False)
+    monkeypatch.setenv("PR_DRAFT", "true")
+    monkeypatch.setattr(flow_mod, "push_and_create_pr",
+                        fake_push_and_create_pr)
+    f = flow_mod.Main2MainFlow()
+    f.push_to_github()
+    assert captured["draft"] is True
 
 
 def test_flow_push_skips_without_repo(monkeypatch) -> None:
@@ -338,7 +359,7 @@ def test_flow_push_skips_without_repo(monkeypatch) -> None:
     assert f.push_to_github() == "SKIP_PUSH"
 
 
-# ---- _close_old_main2main_prs: ready-for-review PRs are merge candidates ----
+# ---- _close_old_main2main_prs: keep the previous PR, close older ones ----
 
 class _GhResult:
     """CompletedProcess-shaped stand-in for a mocked ``gh`` call."""
@@ -349,13 +370,14 @@ class _GhResult:
         self.stderr = ""
 
 
-def test_close_keeps_ready_pr_but_closes_drafts(monkeypatch) -> None:
-    # A PR promoted out of draft (isDraft false) is being prepared for merge:
-    # the daily run must not close it, only the still-draft PRs.
+def test_close_keeps_previous_pr_and_closes_older_regardless_of_draft(monkeypatch) -> None:
+    # New PRs are non-draft, so draft state is no longer a keep signal: the
+    # newest old PR (previous daily PR) is retained, all older ones closed.
     prs = [
         {"number": 101, "title": "[Misc]feat: adapt to vLLM main (aaaaaaaa)", "isDraft": True},
         {"number": 102, "title": "[Misc]feat: adapt to vLLM main (bbbbbbbb)", "isDraft": False},
-        {"number": 100, "title": "[Misc]feat: adapt to vLLM main (cccccccc)", "isDraft": True},
+        {"number": 103, "title": "[Misc]feat: adapt to vLLM main (cccccccc)", "isDraft": False},
+        {"number": 104, "title": "[Misc]feat: adapt to vLLM main (dddddddd)", "isDraft": False},
     ]
     calls: list[list[str]] = []
 
@@ -367,12 +389,14 @@ def test_close_keeps_ready_pr_but_closes_drafts(monkeypatch) -> None:
         return _GhResult()
 
     monkeypatch.setattr(push_to_github.subprocess, "run", fake_run)
-    push_to_github._close_old_main2main_prs("org/repo", "100")
+    push_to_github._close_old_main2main_prs("org/repo", "104")
 
     closed = [a for a in calls if "close" in a]
-    assert [a[a.index("close") + 1] for a in closed] == ["101"]
-    # The ready PR gets no "Superseded by" comment either.
-    assert not any("comment" in a and "102" in a for a in calls)
+    assert sorted(a[a.index("close") + 1] for a in closed) == ["101", "102"]
+    # The retained previous PR (#103) gets no close or "Superseded by" comment.
+    assert not any("comment" in a and "103" in a for a in calls)
+    # Closed PRs do get the superseded comment.
+    assert any("comment" in a and "101" in a for a in calls)
 
 
 def test_close_skips_when_pr_list_fails(monkeypatch) -> None:
@@ -389,11 +413,12 @@ def test_close_skips_when_pr_list_fails(monkeypatch) -> None:
     assert not any("close" in a for a in calls)
 
 
-# ---- _delete_old_main2main_branches: ready-PR head branches are protected ----
+# ---- _delete_old_main2main_branches: open-PR head branches are protected ----
 
-def test_delete_branches_keeps_ready_pr_head(monkeypatch, tmp_path: Path) -> None:
-    # The newest 3 auto branches survive via keep_n; the ready PR's branch is
-    # the OLDEST and must still survive because its PR is a merge candidate.
+def test_delete_branches_keeps_open_pr_head(monkeypatch, tmp_path: Path) -> None:
+    # The newest 3 auto branches survive via keep_n; the retained previous
+    # PR's branch is the OLDEST and must still survive because its PR is open
+    # (it is also non-draft since new PRs are created open).
     fork_branches = [
         "main2main_auto_20261207", "main2main_auto_20261206",
         "main2main_auto_20261205", "main2main_auto_20261204",
@@ -417,12 +442,12 @@ def test_delete_branches_keeps_ready_pr_head(monkeypatch, tmp_path: Path) -> Non
     push_to_github._delete_old_main2main_branches(
         tmp_path, "org/fork", github_repo="org/repo", keep_n=3)
 
-    # Newest 3 kept by keep_n, the ready PR's old head kept by protection;
+    # Newest 3 kept by keep_n, the open PR's old head kept by protection;
     # only the unprotected 20261204 goes.
     assert deleted == [":refs/heads/main2main_auto_20261204"]
 
 
-def test_delete_branches_skips_when_ready_lookup_fails(monkeypatch, tmp_path: Path) -> None:
+def test_delete_branches_skips_when_open_pr_lookup_fails(monkeypatch, tmp_path: Path) -> None:
     # The protection query failed: deleting blindly could strand a merge
     # candidate, so the whole cleanup is skipped.
     deleted: list[str] = []

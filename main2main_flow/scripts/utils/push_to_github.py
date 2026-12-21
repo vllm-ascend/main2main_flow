@@ -7,7 +7,8 @@ In CI mode (default when PUSH_TO_GITHUB=true):
   3. If changes are already on a working branch (no --patch-path), use it directly;
      otherwise create a branch from the current commit and apply the final patch.
   4. Push the branch to the fork repo.
-  5. Open a draft PR via ``gh pr create`` with proper commit-range title.
+  5. Open a PR (non-draft by default; ``PR_DRAFT=true`` requests a draft) via
+     ``gh pr create`` with proper commit-range title.
   6. Add labels (``main2main`` + ``ai-review``) and comment ``/review``
      (initial AI review runs before any ``/ci run``; adding labels alone
      starts no workflow in vllm-ascend).
@@ -24,7 +25,7 @@ Environment variables:
   GH_TOKEN        — GitHub Personal Access Token (required in CI;
                     also used by git push via credential helper)
   PR_LABELS       — comma-separated labels to add (default: "main2main")
-  PR_DRAFT        — "true" (default) or "false"
+  PR_DRAFT        — "false" (default) or "true"
 """
 from __future__ import annotations
 
@@ -486,14 +487,14 @@ def _push_branch_to_fork(ascend_path: Path, branch: str, head_fork: str,
 
 
 def _close_old_main2main_prs(github_repo: str, current_pr_number: str) -> None:
-    """Close all open *draft* main2main auto-PRs except the current one.
+    """Close old open main2main auto-PRs, keeping only the previous one.
 
-    Identifies main2main PRs by title pattern ``[Misc]feat: adapt to vLLM main``
-    and closes them with a comment pointing to the new PR.  A PR that was
-    promoted out of draft (``isDraft == false``, "Ready for review") is a
-    merge candidate a human chose to prepare for merging: it is kept — along
-    with its fork branch (see ``_delete_old_main2main_branches``) — and only
-    logged.
+    Identifies main2main PRs by title pattern ``[Misc]feat: adapt to vLLM main``.
+    Draft state is no longer a keep signal (new PRs are created non-draft):
+    the newest old PR (highest PR number) is retained as the previous PR and
+    every older open one is closed with a comment pointing to the new PR.  The
+    retained previous PR's fork branch is protected by
+    ``_delete_old_main2main_branches``.
     """
     r = subprocess.run(
         ["gh", "pr", "list", "--repo", github_repo,
@@ -510,15 +511,19 @@ def _close_old_main2main_prs(github_repo: str, current_pr_number: str) -> None:
     except json.JSONDecodeError:
         ts_print(f"[push] gh pr list returned non-JSON: {r.stdout[:200]}")
         return
+    others = [pr for pr in prs if str(pr.get("number", "")) != current_pr_number]
+    others.sort(key=lambda pr: int(pr.get("number") or 0), reverse=True)
+    keep_num = str(others[0].get("number", "")) if others else ""
     ts_print(f"[push] Found {len(prs)} open main2main PR(s) to evaluate for closure")
+    if keep_num:
+        ts_print(f"[push] Keeping previous main2main PR #{keep_num}")
     for pr in prs:
         num = str(pr.get("number", ""))
         if num == current_pr_number:
             continue
-        title = pr.get("title", "")
-        if not pr.get("isDraft", False):
-            ts_print(f"[push] Keeping #{num} (marked ready for review, merge candidate): {title}")
+        if num == keep_num:
             continue
+        title = pr.get("title", "")
         ts_print(f"\n[push] Closing old main2main PR #{num}: {title}")
         cr = subprocess.run(
             ["gh", "pr", "close", num, "--repo", github_repo],
@@ -588,18 +593,20 @@ def _update_baseline_after_push(ascend_path: Path, head_fork: str,
     return baseline_ok
 
 
-def _ready_pr_head_branches(github_repo: str) -> set[str] | None:
-    """Head refs of the open, ready-for-review (non-draft) main2main PRs.
+def _open_pr_head_branches(github_repo: str) -> set[str] | None:
+    """Head refs of all open main2main PRs (current + retained previous).
 
+    Draft state no longer distinguishes merge candidates (new PRs are
+    non-draft), so every still-open main2main PR's head branch is protected.
     Returns ``None`` when the query itself fails: the caller must then skip
-    the cleanup rather than fall back to blind deletion — deleting the
-    branch of a merge candidate cannot be undone automatically (the patrol
-    could no longer fetch it to rebase/fix the PR).
+    the cleanup rather than fall back to blind deletion — deleting the branch
+    of an open PR cannot be undone automatically (the patrol could no longer
+    fetch it to rebase/fix the PR).
     """
     r = subprocess.run(
         ["gh", "pr", "list", "--repo", github_repo,
          "--search", MAIN2MAIN_PR_SEARCH,
-         "--state", "open", "--json", "headRefName,isDraft",
+         "--state", "open", "--json", "headRefName",
          "--limit", "50"],
         capture_output=True, text=True,
     )
@@ -611,7 +618,7 @@ def _ready_pr_head_branches(github_repo: str) -> set[str] | None:
     except json.JSONDecodeError:
         ts_print(f"[push] gh pr list returned non-JSON: {r.stdout[:200]}")
         return None
-    return {pr.get("headRefName", "") for pr in prs if not pr.get("isDraft", False)} - {""}
+    return {pr.get("headRefName", "") for pr in prs} - {""}
 
 
 def _delete_old_main2main_branches(ascend_path: Path, head_fork: str,
@@ -619,18 +626,18 @@ def _delete_old_main2main_branches(ascend_path: Path, head_fork: str,
                                     keep_n: int = 3) -> None:
     """Delete old main2main_auto_* branches from the fork, keeping newest N.
 
-    Branches backing an open, ready-for-review main2main PR are never
-    deleted, no matter how old they are: that PR is a merge candidate and
-    losing its branch would strand it (see ``_ready_pr_head_branches``).
+    Branches backing any open main2main PR are never deleted, no matter how
+    old they are: losing the branch would strand the PR (see
+    ``_open_pr_head_branches``).
     """
     if not head_fork:
         return
-    protected = _ready_pr_head_branches(github_repo) if github_repo else set()
+    protected = _open_pr_head_branches(github_repo) if github_repo else set()
     if protected is None:
-        ts_print("[push] Skipping branch cleanup: could not determine ready-PR head branches")
+        ts_print("[push] Skipping branch cleanup: could not determine open-PR head branches")
         return
     if protected:
-        ts_print(f"[push] Protecting ready-PR head branches: {', '.join(sorted(protected))}")
+        ts_print(f"[push] Protecting open-PR head branches: {', '.join(sorted(protected))}")
     # List all branches in the fork
     r = subprocess.run(
         ["gh", "api", f"repos/{head_fork}/branches", "--paginate",
@@ -788,7 +795,7 @@ def push_and_create_pr(
     old_commit: str = "",
     new_commit: str = "",
     head_fork: str = "",
-    draft: bool = True,
+    draft: bool = False,
     labels: list[str] | None = None,
     branch_name: str = "",
     base_ref: str = "",
@@ -1147,8 +1154,8 @@ def main() -> None:
     parser.add_argument("--head-fork", default=os.getenv("HEAD_FORK", ""),
                         help="Fork repo to push to, e.g. vllm-ascend-ci/vllm-ascend.")
     parser.add_argument("--draft", action="store_true",
-                        default=os.getenv("PR_DRAFT", "true").lower() == "true",
-                        help="Create as draft PR (default: true).")
+                        default=os.getenv("PR_DRAFT", "false").lower() == "true",
+                        help="Create as draft PR (default: false).")
     parser.add_argument("--labels", default=os.getenv("PR_LABELS", "main2main"),
                         help="Comma-separated labels to add to the PR.")
     parser.add_argument("--branch-name", default="",

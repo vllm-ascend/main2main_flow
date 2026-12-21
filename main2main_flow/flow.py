@@ -5126,7 +5126,7 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
         github_repo = os.getenv("PR_REPO", "") or github_repo
 
         head_fork = os.getenv("HEAD_FORK", "")
-        draft = os.getenv("PR_DRAFT", "true").lower() == "true"
+        draft = os.getenv("PR_DRAFT", "false").lower() == "true"
         labels_str = os.getenv("PR_LABELS", "main2main")
         labels = [lbl.strip() for lbl in labels_str.split(",") if lbl.strip()]
         branch_name = os.getenv("PR_BRANCH_NAME", "")
