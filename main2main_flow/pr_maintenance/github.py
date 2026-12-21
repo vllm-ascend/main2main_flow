@@ -19,7 +19,6 @@ from .policy import (
     AI_REVIEW_INLINE_MARKER,
     AI_REVIEW_LABEL,
     AUTO_AUTHOR,
-    CI_RUN_LABEL,
     GITHUB_REPO,
     MAIN2MAIN_LABEL,
     MERGEABLE_POLL_ATTEMPTS,
@@ -101,33 +100,56 @@ def refresh_mergeable(number: int) -> dict:
     return pull
 
 
-def discover() -> list[dict]:
-    """Return the conflicting submitter-dev main2main PRs for the patrol matrix."""
+def latest_open_pr() -> dict | None:
+    """Return the newest open submitter-dev main2main PR, or None.
+
+    GitHub search defaults to best-match order; PR numbers are monotonic, so
+    sort locally and take the highest number.  Ineligible newest items are
+    logged and skipped until the first eligible auto PR is found.
+    """
     query = f"repo:{GITHUB_REPO} is:pr is:open label:{MAIN2MAIN_LABEL} author:{AUTO_AUTHOR}"
     pages = gh_json(
         ["--method", "GET", "search/issues", "-f", f"q={query}", "-f", "per_page=100", "--paginate", "--slurp"]
     )
-    numbers = [item["number"] for page in pages for item in page.get("items", [])]
-    found: list[dict] = []
+    numbers = sorted(
+        (item["number"] for page in pages for item in page.get("items", [])),
+        reverse=True,
+    )
     for number in numbers:
         pull = refresh_mergeable(number)
         eligible, reason = is_auto_pr(pull)
         if not eligible:
             print(f"[main2main-pr] skip #{number}: {reason}", file=sys.stderr)
             continue
-        if not is_conflicting(pull):
-            continue
-        if pushed_recently(pull):
-            print(f"[main2main-pr] skip #{number}: head pushed recently", file=sys.stderr)
-            continue
-        found.append(
-            {
-                "number": number,
-                "head_sha": pull["head"]["sha"],
-                "head_ref": pull["head"]["ref"],
-            }
-        )
-    return found
+        pull = dict(pull)
+        pull.setdefault("number", number)
+        return pull
+    return None
+
+
+def discover() -> list[dict]:
+    """Return the newest conflicting submitter-dev main2main PR for the patrol.
+
+    Only the newest open main2main PR (highest PR number) is considered: if
+    it is not conflicting or was pushed recently, older open PRs are ignored
+    for this patrol round instead of falling back to them.
+    """
+    pull = latest_open_pr()
+    if pull is None:
+        return []
+    number = int(pull["number"])
+    if not is_conflicting(pull):
+        return []
+    if pushed_recently(pull):
+        print(f"[main2main-pr] skip #{number}: head pushed recently", file=sys.stderr)
+        return []
+    return [
+        {
+            "number": number,
+            "head_sha": pull["head"]["sha"],
+            "head_ref": pull["head"]["ref"],
+        }
+    ]
 
 
 def guard(pr: int) -> dict:
@@ -167,15 +189,15 @@ def ensure_label(label: str, color: str, description: str) -> None:
 
 
 def rearm_ci(pr: int) -> None:
-    """Re-emit the ``ci-run`` labeled event so E2E runs on the new head.
+    """Comment ``/ci run`` so PR CI starts on the current head.
 
-    Removing a label that is already present emits no event, so it has to go
-    first; the pause lets GitHub settle before the add is observed.
+    ``pr_test.yaml`` on main no longer listens to ``pull_request: labeled``
+    (and never runs on ``synchronize``); it is driven by the slash command,
+    which dispatches ``pr-ci-run`` when ``command_router`` sees the comment.
+    Removing and re-adding the old ``ci-run`` label only reaches the legacy
+    release-branch handler and is a silent no-op on main.
     """
-    ensure_label(CI_RUN_LABEL, "1d76db", "E2E requested manually on the latest commit")
-    remove_label(pr, CI_RUN_LABEL)
-    time.sleep(2)
-    add_label(pr, CI_RUN_LABEL)
+    comment(pr, "/ci run")
 
 
 def _with_run_link(body: str) -> str:
@@ -216,11 +238,17 @@ def resolve_thread(thread_id: str) -> None:
 # --- Review feedback collection ---
 
 
+def issue_comments(pr: int) -> list[dict]:
+    """Return every conversation comment on the PR (paginated, oldest first)."""
+    pages = gh_json([f"repos/{GITHUB_REPO}/issues/{pr}/comments?per_page=100", "--paginate", "--slurp"])
+    if not isinstance(pages, list):
+        return []
+    return [entry for page in pages if isinstance(page, list) for entry in page if isinstance(entry, dict)]
+
+
 def ai_findings(pr: int, selected: tuple[str, ...]) -> list[dict]:
     """Return the open AI-review findings recorded in the summary comment."""
-    pages = gh_json([f"repos/{GITHUB_REPO}/issues/{pr}/comments?per_page=100", "--paginate", "--slurp"])
-    comments = [entry for page in pages for entry in page]
-    state = parse_review_state(comments)
+    state = parse_review_state(issue_comments(pr))
     if not state:
         return []
     findings = [f for f in state.get("findings", []) if f.get("status") == "open"]

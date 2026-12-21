@@ -7,8 +7,10 @@ the AI-review state-comment parser.
 
 from __future__ import annotations
 
+import base64
 import json
 import os
+import zlib
 from dataclasses import dataclass
 
 AUTO_AUTHOR = "submitter-dev"
@@ -17,7 +19,9 @@ UPSTREAM_REPO = "vllm-project/vllm-ascend"
 MAIN2MAIN_LABEL = "main2main"
 CI_RUN_LABEL = "ci-run"
 AI_REVIEW_LABEL = "ai-review"
+AI_REVIEW_PASSED_LABEL = "ai-review-passed"
 AI_REVIEW_STATE_MARKER = "<!-- ai-review-orchestrator:v2 -->"
+AI_REVIEW_SUMMARY_MARKER = "<!-- ai-review-summary -->"
 AI_REVIEW_STATE_DATA = "\n<!-- ai-review-state\n"
 # Inline findings carry this hidden marker; they are already tracked through the
 # state comment, so their threads must not be handled twice as human feedback.
@@ -93,14 +97,30 @@ def is_conflicting(pull: dict) -> bool:
 
 
 def parse_review_state(comments: list[dict]) -> dict | None:
-    """Return the newest AI-review state payload found in *comments*."""
-    for entry in comments:
-        body = entry.get("body", "")
-        if AI_REVIEW_STATE_MARKER not in body or AI_REVIEW_STATE_DATA not in body:
+    """Return the newest AI-review state payload found in *comments*.
+
+    The live summary comment carries ``<!-- ai-review-summary -->`` and a
+    base64(zlib(json)) state block; the legacy orchestrator comment carried a
+    plain JSON payload under ``<!-- ai-review-orchestrator:v2 -->``.  Thread
+    finding comments also embed a state block (evidence only), so only the
+    summary/orchestrator marker qualifies.  Comments arrive oldest-first, so
+    iterate backwards to let a restarted summary win.
+    """
+    for entry in reversed(comments):
+        body = entry.get("body", "") or ""
+        if AI_REVIEW_SUMMARY_MARKER not in body and AI_REVIEW_STATE_MARKER not in body:
             continue
-        raw = body.rsplit(AI_REVIEW_STATE_DATA, 1)[1].removesuffix("\n-->")
+        if AI_REVIEW_STATE_DATA not in body:
+            continue
+        raw = body.rsplit(AI_REVIEW_STATE_DATA, 1)[1]
+        if raw.endswith("\n-->"):
+            raw = raw[: -len("\n-->")]
+        raw = raw.strip()
         try:
-            return json.loads(raw)
-        except json.JSONDecodeError:
+            if raw.startswith("{"):
+                return json.loads(raw)
+            compressed = base64.b64decode(raw, validate=True)
+            return json.loads(zlib.decompress(compressed))
+        except (ValueError, json.JSONDecodeError, zlib.error):
             continue
     return None

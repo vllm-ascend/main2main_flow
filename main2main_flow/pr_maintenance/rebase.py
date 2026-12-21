@@ -8,8 +8,8 @@ PR-specific policy around it:
 * a PR branch must never be replaced by a fresh upstream checkout, so a
   ``use_fresh`` outcome is rolled back and reported as a failure;
 * pushing is ``--force-with-lease`` against the head the job checked out;
-* a successful push re-arms ``ci-run`` because ``pr_test.yaml`` does not run on
-  ``synchronize``;
+* a successful push re-arms CI with a ``/ci run`` comment because
+  ``pr_test.yaml`` does not run on ``synchronize``;
 * a lint failure that survives the auto-fix gets one bounded gate-retry round
   (the fix chain's ``gate_retry`` convention) before the tree is abandoned —
   post-rebase duplicates (the same adaptation landed on both sides) are a

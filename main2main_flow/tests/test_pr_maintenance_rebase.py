@@ -38,20 +38,13 @@ def repo(tmp_path):
 # --- Labels ---
 
 
-def test_rearm_ci_removes_then_adds(monkeypatch):
+def test_rearm_ci_comments_ci_run(monkeypatch):
     calls = []
-    monkeypatch.setattr(gh, "ensure_label", lambda *args: calls.append(("ensure", args[0])))
-    monkeypatch.setattr(gh, "remove_label", lambda pr, label: calls.append(("remove", label)))
-    monkeypatch.setattr(gh, "add_label", lambda pr, label: calls.append(("add", label)))
-    monkeypatch.setattr(gh.time, "sleep", lambda seconds: None)
+    monkeypatch.setattr(gh, "comment", lambda pr, body: calls.append((pr, body)))
 
     gh.rearm_ci(7)
 
-    assert calls == [
-        ("ensure", gh.CI_RUN_LABEL),
-        ("remove", gh.CI_RUN_LABEL),
-        ("add", gh.CI_RUN_LABEL),
-    ]
+    assert calls == [(7, "/ci run")]
 
 
 # --- Workspace ---

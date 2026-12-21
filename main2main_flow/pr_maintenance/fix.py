@@ -102,7 +102,7 @@ VLLM_PIN_FILE = ".github/vllm-main-verified.commit"
 # reusable-workflow calls, and the inner ``run`` job of a fix-mode call is
 # skipped, so at most a skipped check-run carries these names).
 CHAIN_JOB_PREFIX = "main2main fix:"
-COMMAND_JOBS = {"discover", "authorize", "react", "run", "fix-retry"}
+COMMAND_JOBS = {"patrol", "authorize", "react", "run", "fix-retry"}
 
 IGNORED_CONCLUSIONS = {"success", "neutral", "skipped"}
 AGGREGATOR_MARKERS = ("ci-gate", "publish suite status")

@@ -5,6 +5,7 @@ against, so moving the implementation here is invisible to the YAML side:
 
 ``parse``          stdout ``{"ok": bool, ...}``
 ``discover``       stdout ``{"prs": [...]}``
+``patrol``         triage the newest open main2main PR and comment the next command
 ``guard``          stdout ``{"ok": ..., "reason": ..., ...}``
 ``rebase``         exit 0 on success or no-op, 1 on a reported failure
 ``resolve-review`` exit 0 on success or no-op, 1 on a reported failure
@@ -40,6 +41,7 @@ def build_parser() -> argparse.ArgumentParser:
         choices=(
             "parse",
             "discover",
+            "patrol",
             "guard",
             "rebase",
             "resolve-review",
@@ -77,8 +79,12 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "discover":
         print(json.dumps({"prs": discover()}))
         return 0
+    if args.command == "patrol":
+        from .patrol import run_patrol
+
+        return run_patrol()
     if args.pr is None:
-        parser.error("--pr is required for every command except parse and discover")
+        parser.error("--pr is required for every command except parse, discover and patrol")
     if args.command == "guard":
         print(json.dumps(guard(args.pr)))
         return 0

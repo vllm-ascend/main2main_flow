@@ -225,7 +225,7 @@ def test_resolve_review_refuses_a_personal_pr(monkeypatch):
     assert comments and "refused" in comments[0]
 
 
-def test_resolve_review_pushes_then_rearms_ci(monkeypatch, tmp_path):
+def test_resolve_review_pushes_then_publishes_without_restarting_ci(monkeypatch, tmp_path):
     order = []
     monkeypatch.setattr(review, "gh_json", lambda *args, **kwargs: pull())
     monkeypatch.setattr(review, "prepare_workspace", lambda ws, payload: "abc123")
@@ -239,13 +239,13 @@ def test_resolve_review_pushes_then_rearms_ci(monkeypatch, tmp_path):
     monkeypatch.setattr(
         review, "update_baseline_if_current", lambda ws: order.append("baseline") or (False, "not updated")
     )
-    monkeypatch.setattr(review, "rearm_ci", lambda pr: order.append("rearm"))
     monkeypatch.setattr(review, "publish_review_outcome", lambda *args: order.append("publish"))
     monkeypatch.setattr(review, "snapshot_ci_config", lambda ws: {})
     monkeypatch.setattr(review, "AGENT_SUMMARY_FILE", tmp_path / "guide.json")
 
     assert review.resolve_review(7, tmp_path / "ws", (), "alice") == 0
-    assert order == ["push", "baseline", "rearm", "publish"]
+    # CI is requested by the patrol only after the re-review has no findings.
+    assert order == ["push", "baseline", "publish"]
 
 
 def test_resolve_review_announces_a_baseline_write_back(monkeypatch, tmp_path):
@@ -264,7 +264,6 @@ def test_resolve_review_announces_a_baseline_write_back(monkeypatch, tmp_path):
         "update_baseline_if_current",
         lambda ws: (True, "updated to `newsha`; the next daily run inherits this state"),
     )
-    monkeypatch.setattr(review, "rearm_ci", lambda pr: None)
     monkeypatch.setattr(review, "publish_review_outcome", lambda *args: None)
     monkeypatch.setattr(review, "comment", lambda pr, body: comments.append(body))
     monkeypatch.setattr(review, "snapshot_ci_config", lambda ws: {})
@@ -354,7 +353,6 @@ def test_resolve_review_retries_once_when_the_lint_gate_rejects(monkeypatch, tmp
     monkeypatch.setattr(
         review, "update_baseline_if_current", lambda ws: order.append("baseline") or (False, "not updated")
     )
-    monkeypatch.setattr(review, "rearm_ci", lambda pr: order.append("rearm"))
     monkeypatch.setattr(review, "publish_review_outcome", lambda *args: order.append("publish"))
     monkeypatch.setattr(review, "snapshot_ci_config", lambda ws: {})
     monkeypatch.setattr(review, "AGENT_SUMMARY_FILE", tmp_path / "guide.json")
@@ -366,7 +364,7 @@ def test_resolve_review_retries_once_when_the_lint_gate_rejects(monkeypatch, tmp
     monkeypatch.setattr(review, "lint_gate", fake_gate)
 
     assert review.resolve_review(7, tmp_path / "ws", (), "alice") == 0
-    assert order == ["push", "baseline", "rearm", "publish"]
+    assert order == ["push", "baseline", "publish"]
     assert len(prompts) == 2
     assert "ruff/pre-commit gate rejected" not in prompts[0]
     assert "ruff/pre-commit gate rejected" in prompts[1]
@@ -443,12 +441,11 @@ def test_resolve_review_folds_back_a_commit_the_agent_made_itself(monkeypatch, r
     monkeypatch.setattr(review, "run_agent", agent_commits)
     monkeypatch.setattr(review, "push_with_lease", lambda ws, ref, sha: order.append("push"))
     monkeypatch.setattr(review, "update_baseline_if_current", lambda ws: (False, "not updated"))
-    monkeypatch.setattr(review, "rearm_ci", lambda pr: order.append("rearm"))
     monkeypatch.setattr(review, "publish_review_outcome", lambda *args: order.append("publish"))
     monkeypatch.setattr(review, "AGENT_SUMMARY_FILE", tmp_path / "guide.json")
 
     assert review.resolve_review(7, repo, (), "alice") == 0
-    assert order == ["push", "rearm", "publish"]
+    assert order == ["push", "publish"]
     # The recovery unfolded the agent commit, so the harness's own commit on
     # top carries the fix into the pushed head.
     show = subprocess.check_output(["git", "-C", str(repo), "show", "HEAD:feature.py"], text=True)
@@ -515,6 +512,28 @@ def test_resolve_review_reports_a_launch_failure(monkeypatch, tmp_path):
 # --- Pre-rebase (PR 25909: a stale branch fails CI no matter how good the fixes) ---
 
 
+def test_resolve_review_conflict_only_pre_rebases_and_pushes(monkeypatch, tmp_path):
+    order = []
+    comments = []
+    monkeypatch.setattr(review, "gh_json", lambda *args, **kwargs: pull())
+    monkeypatch.setattr(review, "prepare_workspace", lambda ws, payload: "abc123")
+    monkeypatch.setattr(review, "ai_findings", lambda pr, selected: [])
+    monkeypatch.setattr(review, "human_threads", lambda pr: [])
+    monkeypatch.setattr(
+        review, "pre_rebase",
+        lambda ws: {"ok": True, "mode": "rebased", "moved": True,
+                    "base_sha": "f" * 40, "conflicts": ["a.py"], "rounds": 1,
+                    "head": "n" * 40})
+    monkeypatch.setattr(review, "push_with_lease", lambda ws, ref, sha: order.append("push"))
+    monkeypatch.setattr(review, "update_baseline_if_current", lambda ws: (False, "not updated"))
+    monkeypatch.setattr(review, "comment", lambda pr, body: comments.append(body))
+
+    assert review.resolve_review(7, tmp_path / "ws", (), "alice") == 0
+    assert order == ["push"]
+    assert comments and "no open AI-review findings" in comments[0]
+    assert "rebased onto main@" in comments[0]
+
+
 def test_resolve_review_pre_rebases_and_snapshots_after_the_rebase(monkeypatch, tmp_path):
     order = []
     comments = []
@@ -542,14 +561,13 @@ def test_resolve_review_pre_rebases_and_snapshots_after_the_rebase(monkeypatch, 
     monkeypatch.setattr(review, "commit_changes", lambda ws, message: "newsha")
     monkeypatch.setattr(review, "push_with_lease", lambda ws, ref, sha: order.append("push"))
     monkeypatch.setattr(review, "update_baseline_if_current", lambda ws: (False, "not updated"))
-    monkeypatch.setattr(review, "rearm_ci", lambda pr: order.append("rearm"))
     monkeypatch.setattr(review, "publish_review_outcome", lambda *args: order.append("publish"))
     monkeypatch.setattr(review, "comment", lambda pr, body: comments.append(body))
     monkeypatch.setattr(review, "AGENT_SUMMARY_FILE", tmp_path / "guide.json")
 
     assert review.resolve_review(7, tmp_path / "ws", (), "alice") == 0
     assert order[:3] == ["rebase", "snapshot", "agent"]
-    assert order[-3:] == ["push", "rearm", "publish"]
+    assert order[-2:] == ["push", "publish"]
     # A conflict the pre-rebase resolved is agent output on top of main —
     # the PR comment says so instead of leaving it hidden in the history.
     assert any("conflicts resolved" in body for body in comments)
@@ -574,13 +592,12 @@ def test_resolve_review_publishes_a_rebase_only_head_when_the_agent_changes_noth
     monkeypatch.setattr(review, "load_resolution", lambda: {"items": [], "summary": ""})
     monkeypatch.setattr(review, "push_with_lease", lambda ws, ref, sha: order.append("push"))
     monkeypatch.setattr(review, "update_baseline_if_current", lambda ws: (False, "not updated"))
-    monkeypatch.setattr(review, "rearm_ci", lambda pr: order.append("rearm"))
     monkeypatch.setattr(review, "comment", lambda pr, body: comments.append(body))
     monkeypatch.setattr(review, "snapshot_ci_config", lambda ws: {})
     monkeypatch.setattr(review, "AGENT_SUMMARY_FILE", tmp_path / "guide.json")
 
     assert review.resolve_review(7, tmp_path / "ws", (), "alice") == 0
-    assert order == ["push", "rearm"]
+    assert order == ["push"]
     assert comments and "no review code changes were needed" in comments[0]
     assert "rebased onto main@" in comments[0]
 
@@ -660,11 +677,10 @@ def test_resolve_review_pre_rebase_can_be_disabled(monkeypatch, tmp_path):
     monkeypatch.setattr(
         review, "update_baseline_if_current", lambda ws: order.append("baseline") or (False, "not updated")
     )
-    monkeypatch.setattr(review, "rearm_ci", lambda pr: order.append("rearm"))
     monkeypatch.setattr(review, "publish_review_outcome", lambda *args: order.append("publish"))
     monkeypatch.setattr(review, "snapshot_ci_config", lambda ws: {})
     monkeypatch.setattr(review, "AGENT_SUMMARY_FILE", tmp_path / "guide.json")
 
     assert review.resolve_review(7, tmp_path / "ws", (), "alice") == 0
     assert "rebase" not in order
-    assert order == ["push", "baseline", "rearm", "publish"]
+    assert order == ["push", "baseline", "publish"]

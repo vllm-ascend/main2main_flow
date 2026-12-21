@@ -92,24 +92,104 @@ def test_pushed_recently(monkeypatch):
     assert gh.pushed_recently(pull()) is False
 
 
-def test_discover_filters_to_conflicting_auto_prs(monkeypatch):
-    pages = [{"items": [{"number": 1}, {"number": 2}, {"number": 3}]}]
+def test_discover_selects_only_newest_open_pr(monkeypatch):
+    # Search order is not creation order; numbers are monotonic, so the
+    # highest number is the newest PR and the only one that may be handled.
+    pages = [{"items": [{"number": 1}, {"number": 3}, {"number": 2}]}]
     pulls = {
         1: pull(),
-        2: pull(user={"login": "zhao-stack"}),
-        3: pull(mergeable_state="clean", mergeable=True),
+        2: pull(),
+        3: pull(),
     }
+    refreshed: list[int] = []
 
     def fake_gh(*args, **kwargs):
         if any("search/issues" in arg for arg in args):
             return pages
         return pulls[int(args[0].rsplit("/", 1)[1])]
 
+    def fake_refresh(number):
+        refreshed.append(number)
+        return pulls[number]
+
     monkeypatch.setattr(gh, "gh_json", fake_gh)
-    monkeypatch.setattr(gh, "refresh_mergeable", lambda number: pulls[number])
+    monkeypatch.setattr(gh, "refresh_mergeable", fake_refresh)
     monkeypatch.setattr(gh, "pushed_recently", lambda *args, **kwargs: False)
 
-    assert gh.discover() == [{"number": 1, "head_sha": "abc", "head_ref": "main2main_auto"}]
+    assert gh.discover() == [{"number": 3, "head_sha": "abc", "head_ref": "main2main_auto"}]
+    assert refreshed == [3]
+
+
+def test_discover_ignores_older_conflicting_pr_when_newest_not_conflicting(monkeypatch):
+    pages = [{"items": [{"number": 1}, {"number": 2}]}]
+    pulls = {
+        1: pull(),
+        2: pull(mergeable_state="clean", mergeable=True),
+    }
+    refreshed: list[int] = []
+
+    def fake_gh(*args, **kwargs):
+        if any("search/issues" in arg for arg in args):
+            return pages
+        return pulls[int(args[0].rsplit("/", 1)[1])]
+
+    def fake_refresh(number):
+        refreshed.append(number)
+        return pulls[number]
+
+    monkeypatch.setattr(gh, "gh_json", fake_gh)
+    monkeypatch.setattr(gh, "refresh_mergeable", fake_refresh)
+    monkeypatch.setattr(gh, "pushed_recently", lambda *args, **kwargs: False)
+
+    assert gh.discover() == []
+    assert refreshed == [2]
+
+
+def test_discover_skips_recently_pushed_newest_without_fallback(monkeypatch):
+    pages = [{"items": [{"number": 1}, {"number": 2}]}]
+    pulls = {1: pull(), 2: pull()}
+    refreshed: list[int] = []
+
+    def fake_gh(*args, **kwargs):
+        if any("search/issues" in arg for arg in args):
+            return pages
+        return pulls[int(args[0].rsplit("/", 1)[1])]
+
+    def fake_refresh(number):
+        refreshed.append(number)
+        return pulls[number]
+
+    monkeypatch.setattr(gh, "gh_json", fake_gh)
+    monkeypatch.setattr(gh, "refresh_mergeable", fake_refresh)
+    monkeypatch.setattr(gh, "pushed_recently", lambda *args, **kwargs: True)
+
+    assert gh.discover() == []
+    assert refreshed == [2]
+
+
+def test_discover_skips_ineligible_newest_and_uses_next_eligible(monkeypatch):
+    pages = [{"items": [{"number": 4}, {"number": 5}]}]
+    pulls = {
+        4: pull(),
+        5: pull(user={"login": "zhao-stack"}),
+    }
+    refreshed: list[int] = []
+
+    def fake_gh(*args, **kwargs):
+        if any("search/issues" in arg for arg in args):
+            return pages
+        return pulls[int(args[0].rsplit("/", 1)[1])]
+
+    def fake_refresh(number):
+        refreshed.append(number)
+        return pulls[number]
+
+    monkeypatch.setattr(gh, "gh_json", fake_gh)
+    monkeypatch.setattr(gh, "refresh_mergeable", fake_refresh)
+    monkeypatch.setattr(gh, "pushed_recently", lambda *args, **kwargs: False)
+
+    assert gh.discover() == [{"number": 4, "head_sha": "abc", "head_ref": "main2main_auto"}]
+    assert refreshed == [5, 4]
 
 
 # --- Review feedback parsing ---

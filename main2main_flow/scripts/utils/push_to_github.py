@@ -8,7 +8,9 @@ In CI mode (default when PUSH_TO_GITHUB=true):
      otherwise create a branch from the current commit and apply the final patch.
   4. Push the branch to the fork repo.
   5. Open a draft PR via ``gh pr create`` with proper commit-range title.
-  6. Add labels to the PR.
+  6. Add labels (``main2main`` + ``ai-review``) and comment ``/review``
+     (initial AI review runs before any ``/ci run``; adding labels alone
+     starts no workflow in vllm-ascend).
   7. Write the PR URL to a file for downstream workflow steps.
 
 In local mode (PUSH_TO_GITHUB not set):
@@ -727,6 +729,56 @@ def _add_labels(github_repo: str, pr_number: str, labels: list[str]) -> str | No
     return f"labels {missing} missing on PR {pr_number} after 3 attempts: {last_err}"
 
 
+def _comment_pr_command(github_repo: str, pr_number: str,
+                        command: str = "/review") -> str | None:
+    """Post *command* on the PR; return None on success, failure reason.
+
+    Adding labels triggers nothing by itself in vllm-ascend: an initial
+    ``/review`` comment (with the ``ai-review`` label present) starts AI
+    review first; the patrol requests ``/ci run`` only after the review has
+    no open findings.  Uses the same REST API + retry shape as
+    ``_add_labels``.
+    """
+    last_err = ""
+    for attempt in range(1, 4):
+        result = subprocess.run(
+            ["gh", "api", "--method", "POST",
+             "-H", "Accept: application/vnd.github+json",
+             "--input", "-",
+             f"/repos/{github_repo}/issues/{pr_number}/comments"],
+            input=json.dumps({"body": command}),
+            capture_output=True, text=True, timeout=120,
+        )
+        if result.returncode == 0:
+            ts_print(f"[push] Posted {command} comment on PR {pr_number}")
+            return None
+        last_err = result.stderr.strip()
+        ts_print(f"[push] {command} comment attempt {attempt}/3 FAILED: {last_err}")
+        if attempt < 3:
+            time.sleep(15 * attempt)
+    ts_print(
+        f"::error::[push] Failed to post {command} on PR "
+        f"{github_repo}#{pr_number} — AI review will not start. "
+        f"POST failed 3x: {last_err}"
+    )
+    return f"{command} comment failed on PR {pr_number} after 3 attempts: {last_err}"
+
+
+def _label_and_request_review(github_repo: str, pr_number: str,
+                              labels: list[str]) -> str | None:
+    """Apply *labels* (+ ``ai-review``), then comment ``/review``.
+
+    The comment waits for a successful label application: ``/review``
+    requires the passive ``ai-review`` label, and a failed label POST likely
+    means the token also lacks the issues:write permission the comment needs.
+    """
+    effective = list(dict.fromkeys([*labels, "ai-review"]))
+    label_error = _add_labels(github_repo, pr_number, effective)
+    if label_error:
+        return label_error
+    return _comment_pr_command(github_repo, pr_number, "/review")
+
+
 def push_and_create_pr(
     ascend_path: Path,
     github_repo: str,
@@ -746,10 +798,11 @@ def push_and_create_pr(
 
     Returns the PR URL, or "" when preconditions are not met.
     Raises subprocess.CalledProcessError on git/gh failure — including a
-    PR whose labels could not be applied and verified: without the
-    ``main2main`` label the PR's CI never runs, so the run fails loudly
-    instead of shipping a silently unlabelled PR (raised only after the
-    baseline write-back, which must not be lost to a label problem).
+    PR whose labels could not be applied and verified, or whose ``/review``
+    comment could not be posted: without the ``main2main``/``ai-review``
+    labels the PR's review/CI never starts, so the run fails loudly instead
+    of shipping a silently unreviewed PR (raised only after the baseline
+    write-back, which must not be lost to a label/comment problem).
     """
     if not github_repo:
         ts_print("[push] GITHUB_REPO is empty, cannot create PR.", file=sys.stderr)
@@ -905,17 +958,19 @@ def push_and_create_pr(
             run_git(ascend_path, "remote", "set-url", "origin", saved_origin)
         ts_print(f"\n[push] PR created: {pr_url}")
 
-        # ---- labels ----
+        # ---- labels + /review comment ----
         # 10s after create: GitHub is still finalizing the new PR, and an
         # immediate label POST can race that (user request 2026-09-13).
-        # _add_labels retries on top of this.
+        # _label_and_request_review retries on top of this: the labels must
+        # be confirmed before /review is posted, or AI review is not
+        # authorized (and findings must clear before the patrol requests CI).
         pr_number = pr_url.rstrip("/").rsplit("/", 1)[-1]
-        label_error: str | None = None
+        trigger_error: str | None = None
         if pr_number.isdigit():
             if labels is None:
                 labels = ["main2main"]
             time.sleep(10)
-            label_error = _add_labels(github_repo, pr_number, labels)
+            trigger_error = _label_and_request_review(github_repo, pr_number, labels)
 
         # ---- persist PR URL ----
         pr_url_file = "/tmp/main2main/pr_url.txt"
@@ -940,18 +995,19 @@ def push_and_create_pr(
         _delete_old_main2main_branches(ascend_path, head_fork,
                                         github_repo=github_repo, keep_n=keep_n)
 
-        # ---- label verdict ----
+        # ---- label / review-comment verdict ----
         # Deliberately the LAST step: the PR is already up and the baseline
-        # ref above must survive a missing label, or the next run silently
-        # loses the accumulated adaptation (fresh mode).  Failing here turns
-        # the run red so the unlabelled PR is seen the same night instead of
-        # waiting hours for a human to notice CI never started.
-        if label_error:
+        # ref above must survive a missing label or a missing /review
+        # comment, or the next run silently loses the accumulated adaptation
+        # (fresh mode).  Failing here turns the run red so the PR is seen the
+        # same night instead of waiting hours for a human to notice AI review
+        # never started.
+        if trigger_error:
             raise subprocess.CalledProcessError(
                 1,
-                f"gh api --method POST /repos/{github_repo}/issues/{pr_number}/labels",
+                f"label + /review request on {github_repo}#{pr_number}",
                 output=pr_url,
-                stderr=label_error,
+                stderr=trigger_error,
             )
 
     finally:

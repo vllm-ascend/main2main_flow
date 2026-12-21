@@ -538,3 +538,78 @@ def test_labels_present_treats_an_unreadable_list_as_all_missing(monkeypatch) ->
         lambda cmd, **kwargs: _GhResult(returncode=1))
 
     assert push_to_github._labels_present("org/repo", "101", ["main2main"]) == ["main2main"]
+
+
+# ---- _comment_pr_command / _label_and_request_review: a new PR runs AI
+# ---- review first (ai-review label + /review comment), not /ci run ----
+
+
+def test_comment_pr_command_posts_slash_command(monkeypatch) -> None:
+    calls: list[dict] = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append({"cmd": list(cmd), "input": kwargs.get("input")})
+        return _GhResult()
+
+    monkeypatch.setattr(push_to_github.subprocess, "run", fake_run)
+    assert push_to_github._comment_pr_command("org/repo", "101", "/review") is None
+    assert len(calls) == 1
+    assert "/repos/org/repo/issues/101/comments" in calls[0]["cmd"]
+    assert json.loads(calls[0]["input"]) == {"body": "/review"}
+
+
+def test_comment_pr_command_retries_then_succeeds(monkeypatch) -> None:
+    results = [_GhResult(returncode=1), _GhResult()]
+
+    def fake_run(cmd, **kwargs):
+        return results.pop(0)
+
+    monkeypatch.setattr(push_to_github.subprocess, "run", fake_run)
+    monkeypatch.setattr(push_to_github.time, "sleep", lambda s: None)
+    assert push_to_github._comment_pr_command("org/repo", "101", "/review") is None
+    assert results == []
+
+
+def test_comment_pr_command_fails_loudly_after_three_attempts(monkeypatch) -> None:
+    attempts: list[list[str]] = []
+
+    def fake_run(cmd, **kwargs):
+        attempts.append(list(cmd))
+        return _GhResult(returncode=1)
+
+    monkeypatch.setattr(push_to_github.subprocess, "run", fake_run)
+    monkeypatch.setattr(push_to_github.time, "sleep", lambda s: None)
+    error = push_to_github._comment_pr_command("org/repo", "101", "/review")
+    assert error is not None
+    assert "/review" in error
+    assert len(attempts) == 3
+
+
+def test_label_and_request_review_skips_comment_when_label_fails(monkeypatch) -> None:
+    calls: list[str] = []
+    labels_seen: list[list[str]] = []
+    monkeypatch.setattr(
+        push_to_github, "_add_labels",
+        lambda repo, pr, labels: labels_seen.append(list(labels)) or "label error")
+    monkeypatch.setattr(
+        push_to_github, "_comment_pr_command",
+        lambda repo, pr, command="/review": calls.append(command) or None)
+    assert push_to_github._label_and_request_review(
+        "org/repo", "101", ["main2main"]) == "label error"
+    assert calls == []
+    assert labels_seen == [["main2main", "ai-review"]]
+
+
+def test_label_and_request_review_adds_ai_review_and_comments_review(monkeypatch) -> None:
+    calls: list[str] = []
+    labels_seen: list[list[str]] = []
+    monkeypatch.setattr(
+        push_to_github, "_add_labels",
+        lambda repo, pr, labels: labels_seen.append(list(labels)) or None)
+    monkeypatch.setattr(
+        push_to_github, "_comment_pr_command",
+        lambda repo, pr, command="/review": calls.append(command) or None)
+    assert push_to_github._label_and_request_review(
+        "org/repo", "101", ["main2main"]) is None
+    assert labels_seen == [["main2main", "ai-review"]]
+    assert calls == ["/review"]

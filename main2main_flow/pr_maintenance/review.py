@@ -11,8 +11,8 @@ deterministic is owned here:
   the re-armed CI will verify;
 * nothing is pushed without a code change and a fresh lease — except a
   rebase-only head, which is this command's own refresh of the PR;
-* a new head re-arms ``ci-run`` and a re-review, because ``pr_test.yaml`` does
-  not run on ``synchronize``.
+* a new head re-requests AI review validation but does not request CI: the
+  patrol comments ``/ci run`` only after the review has no open findings.
 """
 
 from __future__ import annotations
@@ -45,7 +45,6 @@ from .github import (
     gh_json,
     human_threads,
     read_allowlist,
-    rearm_ci,
     reply_to_comment,
     resolve_thread,
 )
@@ -199,15 +198,11 @@ def resolve_review(pr: int, workspace: Path, findings: tuple[str, ...], actor: s
         comment(pr, f"[Bot]: could not prepare the PR workspace.\n\n```\n{exc}\n```")
         print(f"[main2main-pr] prepare workspace failed: {exc}", file=sys.stderr)
         return 1
-    open_findings = ai_findings(pr, findings)
-    threads = human_threads(pr)
-    if not open_findings and not threads:
-        comment(pr, "[Bot]: no open AI-review findings or unresolved human review threads to address.")
-        return 0
-
-    # Pre-rebase onto current main BEFORE the agent round: the PR CI the
-    # re-armed head triggers rebases onto a main snapshot before running, so
-    # a stale branch fails its CI no matter how good the review fixes are.
+    # Pre-rebase onto current main BEFORE checking review items / running the
+    # agent: the PR CI the new head triggers rebases onto a main snapshot
+    # before running, so a stale branch fails its CI no matter how good the
+    # review fixes are.  Running it first also lets a conflict-only request
+    # refresh the branch instead of returning "nothing to address".
     # The CI snapshot below is deliberately taken AFTER the rebase, so
     # main-side `.github/` changes are part of the baseline rather than
     # "agent CI edits" that would be reverted as forbidden.
@@ -241,6 +236,29 @@ def resolve_review(pr: int, workspace: Path, findings: tuple[str, ...], actor: s
                 f"conflicts resolved: {len(outcome.get('conflicts') or [])})",
                 file=sys.stderr,
             )
+
+    open_findings = ai_findings(pr, findings)
+    threads = human_threads(pr)
+    if not open_findings and not threads:
+        if not rebased:
+            comment(pr, "[Bot]: no open AI-review findings or unresolved human review threads to address.")
+            return 0
+        try:
+            push_with_lease(workspace, pull["head"]["ref"], expected)
+        except RuntimeError as exc:
+            comment(pr, f"[Bot]: the rebased branch could not be pushed.\n\n```\n{exc}\n```")
+            print(f"[main2main-pr] rebase-only push rejected: {exc}", file=sys.stderr)
+            return 1
+        _, baseline_note = update_baseline_if_current(workspace)
+        print(f"[main2main-pr] baseline: {baseline_note}", file=sys.stderr)
+        comment(
+            pr,
+            "[Bot]: no open AI-review findings or unresolved human review threads to "
+            "address, but the branch was rebased "
+            f"onto main@{rebased['base_sha'][:12]} (mode `{rebased['mode']}`, conflicts: "
+            f"{', '.join(rebased.get('conflicts') or []) or 'none'}).",
+        )
+        return 0
 
     AGENT_SUMMARY_FILE.parent.mkdir(parents=True, exist_ok=True)
     AGENT_SUMMARY_FILE.unlink(missing_ok=True)
@@ -352,13 +370,11 @@ def resolve_review(pr: int, workspace: Path, findings: tuple[str, ...], actor: s
             return 1
         _, baseline_note = update_baseline_if_current(workspace)
         print(f"[main2main-pr] baseline: {baseline_note}", file=sys.stderr)
-        rearm_ci(pr)
         comment(
             pr,
             "[Bot]: no review code changes were needed, but the branch was rebased "
             f"onto main@{rebased['base_sha'][:12]} (mode `{rebased['mode']}`, conflicts: "
-            f"{', '.join(rebased.get('conflicts') or []) or 'none'}). E2E has been "
-            "requested on the new head.",
+            f"{', '.join(rebased.get('conflicts') or []) or 'none'}).",
         )
         return 0
 
@@ -388,8 +404,9 @@ def resolve_review(pr: int, workspace: Path, findings: tuple[str, ...], actor: s
     baseline_updated, baseline_note = update_baseline_if_current(workspace)
     print(f"[main2main-pr] baseline: {baseline_note}", file=sys.stderr)
 
-    # A new head needs a fresh E2E; pr_test.yaml does not listen to synchronize.
-    rearm_ci(pr)
+    # Do NOT comment /ci run here: the patrol requests CI only after the
+    # re-review has no open findings.  publish_review_outcome re-requests
+    # validation of the fixed findings, which clears the board for that.
     publish_review_outcome(pr, open_findings, threads, load_resolution(), new_sha, actor)
     if baseline_updated:
         comment(pr, f"[Bot]: main2main baseline {baseline_note}.")
