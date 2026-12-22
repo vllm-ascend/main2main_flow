@@ -123,6 +123,114 @@ def _parse_summary_files(summary_text: str, step_id: str) -> set[str]:
     return set()
 
 
+_FENCED_CODE_BLOCK_RE = re.compile(
+    r"(?ms)^[ \t]*```[^\n]*\n.*?^[ \t]*```[ \t]*(?:\n|\Z)")
+# Raw interface-assessment evidence that has leaked into a prose column
+# before (PR #27574): the adapter dumped the fenced JSON block inside Change.
+_INLINE_EVIDENCE_RE = re.compile(
+    r'\s*"(?:report_sha256|root_cause_id|items|step_id)"\s*:')
+
+
+def _strip_fenced_code_blocks(text: str) -> str:
+    """Remove fenced code blocks (e.g. ```interface-assessment ...```)."""
+    return _FENCED_CODE_BLOCK_RE.sub("", text or "")
+
+
+def _clean_summary_prose(text: str, limit: int = 2000) -> str:
+    """Normalize a Cause/Change column: no code fences, no raw JSON evidence."""
+    text = _strip_fenced_code_blocks(text)
+    parts = _INLINE_EVIDENCE_RE.split(text, maxsplit=1)
+    text = parts[0]
+    text = re.sub(r"\s+", " ", text).strip()
+    if len(text) > limit:
+        text = text[: limit - 1].rstrip() + "…"
+    return text
+
+
+def _escape_table_cell(text: str, limit: int = 1600) -> str:
+    """Sanitize prose for a markdown table cell (no newlines/raw pipes)."""
+    return _clean_summary_prose(text, limit=limit).replace("|", "\\|")
+
+
+def _parse_step_summary_entry(summary_text: str, step_id: str,
+                              commit_url: str) -> dict:
+    """Parse one step's Cause/Change/Upstream source from step_summary.md.
+
+    Fenced code blocks are stripped first and collection stops at markdown
+    headings/fences — the interface-assessment JSON block required by the
+    interface handoff lives in the same file and must never be concatenated
+    into the PR table's Change cell (PR #27574).
+    """
+    prose = _strip_fenced_code_blocks(summary_text)
+    is_noop = bool(re.search(
+        rf"^- {re.escape(step_id)}:\s*No-op", prose, re.M))
+    cause = ""
+    change = ""
+    upstream_links: list[str] = []
+    in_our_step = False
+    collecting = ""  # "cause" or "change"
+    parts: list[str] = []
+
+    def _flush() -> None:
+        nonlocal cause, change, collecting, parts
+        if collecting == "cause":
+            cause = " ".join(parts)
+        elif collecting == "change":
+            change = " ".join(parts)
+        collecting = ""
+        parts = []
+
+    for dline in prose.strip().splitlines():
+        dl = dline.strip()
+        if dl.startswith(f"- {step_id}:"):
+            in_our_step = True
+            continue
+        if in_our_step and dl.startswith("- step-") and ":" in dl:
+            _flush()
+            break
+        if not in_our_step:
+            continue
+        if dl.startswith("#") or dl.startswith("```"):
+            # Next section / leftover fence — stop appending prose.
+            _flush()
+            continue
+        if dl.startswith("Cause:"):
+            _flush()
+            collecting = "cause"
+            parts = [dl.removeprefix("Cause:").strip()]
+            continue
+        if dl.startswith("Change:"):
+            _flush()
+            collecting = "change"
+            parts = [dl.removeprefix("Change:").strip()]
+            continue
+        if dl.startswith("Upstream source:") or dl.startswith("Upstream commit:"):
+            m = re.search(r"\[([^\]]+)\]\(([^\)]+)\)", dl)
+            if m:
+                upstream_links.append(f"[{m.group(1)[:8]}]({m.group(2)})")
+            else:
+                sha = dl.split(":", 1)[1].strip()
+                if re.fullmatch(r"[0-9a-fA-F]{7,40}", sha):
+                    upstream_links.append(f"[{sha[:8]}]({commit_url}/{sha})")
+            continue
+        if collecting and parts and dline.startswith(("  ", "\t")):
+            parts.append(dl)
+    _flush()
+    return {
+        "is_noop": is_noop,
+        "cause": _clean_summary_prose(cause),
+        "change": _clean_summary_prose(change),
+        "upstream_links": upstream_links,
+    }
+
+
+def _dedupe_step_files(step_files: list[str],
+                       already_seen: set[str]) -> list[str]:
+    """Prefer files not yet attributed to an earlier step row (PR #27574)."""
+    fresh = [f for f in step_files if f not in already_seen]
+    return fresh if fresh else step_files
+
+
 def _filter_upstream_links(links: list[str], chunk_shas: set[str]) -> list[str]:
     """Drop sha-labeled upstream citations that are outside the step's chunk.
 
@@ -366,6 +474,12 @@ def _gate_e2e_summary() -> str:
             line += " — fix budget spent"
     if n_coll:
         line += f", {n_coll} collection-error suite(s)"
+    vllm_commit = data.get("vllm_commit") or ""
+    if vllm_commit:
+        line += f" · vLLM main `{vllm_commit[:8]}`"
+        if data.get("vllm_commit_mismatch"):
+            actual = data.get("vllm_commit_actual") or "unknown"
+            line += f" (checkout mismatch: `{actual[:8]}`)"
     return line
 
 
@@ -2826,11 +2940,45 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
             ts_print("[gate_e2e] SKIP_E2E_TEST=true, skipping")
             return {"status": "skipped", "reason": "SKIP_E2E_TEST"}
 
+        gate_vllm_commit = (self.state.last_verified_commit
+                            or self.state.cur_vllm_commit)
         result_out: dict = {"rounds": [], "fix_actions": [], "statics": [],
-                            "collection_errors": []}
+                            "collection_errors": [],
+                            "vllm_commit": gate_vllm_commit}
+        target_commit = (self.state.target_commit
+                         or self.state.cur_vllm_commit)
+        if target_commit:
+            result_out["vllm_target_commit"] = target_commit
+            if (self.state.final_status == UpgradeCompleted
+                    and gate_vllm_commit
+                    and gate_vllm_commit != target_commit):
+                result_out["vllm_commit_mismatch"] = True
+                ts_print(f"[gate_e2e] WARNING verified commit "
+                         f"{gate_vllm_commit[:8]} != target "
+                         f"{target_commit[:8]} on a completed run")
         try:
             ascend_path = self.state.vllm_ascend_path
             vllm_path = self.state.vllm_path
+            # Record whether the actual checkout matches the commit we claim
+            # the gate ran against (PR #27574's body reported the stale base
+            # pin 99330f3 while .github/vllm-main-verified.commit was
+            # 628f5ce8).
+            if (vllm_path and gate_vllm_commit
+                    and (Path(vllm_path) / ".git").exists()):
+                try:
+                    actual_head = run_git(vllm_path, "rev-parse",
+                                          "HEAD").strip()
+                except Exception as exc:  # noqa: BLE001 — keep the verdict
+                    ts_print(f"[gate_e2e] WARNING could not read vLLM "
+                             f"checkout HEAD: {exc}")
+                    actual_head = ""
+                if actual_head:
+                    result_out["vllm_commit_actual"] = actual_head
+                    if not actual_head.startswith(gate_vllm_commit):
+                        result_out["vllm_commit_mismatch"] = True
+                        ts_print(f"[gate_e2e] WARNING vLLM checkout HEAD "
+                                 f"{actual_head[:8]} does not match expected "
+                                 f"{gate_vllm_commit[:8]}")
             gate_dir.mkdir(parents=True, exist_ok=True)
             # Known generated artifacts (torch.compile output, runtime/ config)
             # must never enter the diff this gate checks; unknown ones that
@@ -4575,6 +4723,7 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
         ``unattributed-N`` headers instead of ``step-N``.
         """
         commit_url = "https://github.com/vllm-project/vllm/commit"
+        summary_text = _strip_fenced_code_blocks(summary_text)
         items: list[dict] = []
         # Match `- unattributed-N: Adapted — ...` headers (N is any digit).
         header_re = re.compile(r"^- unattributed-\d+:\s*Adapted\s*—\s*(.*)$")
@@ -4635,8 +4784,8 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
                 change = " ".join(parts)
             items.append({
                 "files": files,
-                "cause": cause,
-                "change": change,
+                "cause": _clean_summary_prose(cause),
+                "change": _clean_summary_prose(change),
                 "upstream_links": upstream_links,
             })
         return items
@@ -4790,61 +4939,12 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
             ssp_text = ""
             if ssp.exists():
                 ssp_text = ssp.read_text(encoding="utf-8")
-                # No-op step: "- step-N: No-op — <reason>" (no adaptation).
-                # Such steps only confirm the upstream range has no
-                # vllm-ascend impact — collapse them into one summary row
-                # instead of an empty table line.
-                if re.search(rf"^- {re.escape(s['id'])}:\s*No-op", ssp_text, re.M):
-                    is_noop = True
-                in_our_step = False
-                parts: list[str] = []
-                collecting: str = ""  # "cause" or "change"
-                for dline in ssp_text.strip().splitlines():
-                    dl = dline.strip()
-                    # Per-step section: e.g. "- step-2: Adapted — ..."
-                    if dl.startswith(f"- {s['id']}:"):
-                        in_our_step = True
-                        continue
-                    # Next step entry starts → stop collecting
-                    if in_our_step and dl.startswith("- step-") and ":" in dl:
-                        break
-                    if not in_our_step:
-                        continue
-                    if dl.startswith("Cause:"):
-                        collecting = "cause"
-                        parts = [dl.removeprefix("Cause:").strip()]
-                        continue
-                    if dl.startswith("Change:"):
-                        if collecting == "cause":
-                            cause = " ".join(parts)
-                        collecting = "change"
-                        parts = [dl.removeprefix("Change:").strip()]
-                        continue
-                    if dl.startswith("Upstream source:") or dl.startswith("Upstream commit:"):
-                        # Parse: "Upstream source: [sha](url)" or "Upstream commit: <sha>"
-                        m = re.search(r'\[([^\]]+)\]\(([^\)]+)\)', dl)
-                        if m:
-                            upstream_links.append(f"[{m.group(1)[:8]}]({m.group(2)})")
-                        else:
-                            # Plain SHA format: "Upstream commit: <sha>".
-                            # Only build a link for a real sha — the agent
-                            # sometimes writes "(unknown ...)" here, which
-                            # must not become a malformed markdown link.
-                            sha = dl.split(":", 1)[1].strip()
-                            if re.fullmatch(r"[0-9a-fA-F]{7,40}", sha):
-                                upstream_links.append(
-                                    f"[{sha[:8]}]({commit_url}/{sha})")
-                        continue
-                    # Continuation lines (indented with 2+ spaces or tab).
-                    # Only match indented lines — the old fallback (dl and not
-                    # dl.startswith("-")) was too broad and caught unrelated
-                    # lines like "Upstream commit:" into the cause/change text.
-                    if collecting and parts and dline.startswith(("  ", "\t")):
-                        parts.append(dl)
-                if collecting == "cause":
-                    cause = " ".join(parts)
-                elif collecting == "change":
-                    change = " ".join(parts)
+                parsed = _parse_step_summary_entry(ssp_text, s["id"],
+                                                   commit_url)
+                cause = parsed["cause"]
+                change = parsed["change"]
+                upstream_links = parsed["upstream_links"]
+                is_noop = parsed["is_noop"]
             # The adapter sometimes cites an upstream commit it merely saw
             # in the range's git log rather than the commit that drove this
             # step's change — PR #16424 shipped rows pairing ROCm/doc-only
@@ -4889,6 +4989,7 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
                                   if f in cumulative_files]
                 else:
                     step_files = []
+            step_files = _dedupe_step_files(step_files, seen_files)
             seen_files.update(step_files)
             if is_noop and not step_files and not cause and not change:
                 # No-op step: no vllm-ascend impact — exclude from the PR
@@ -4965,13 +5066,13 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
                     links = [f"[{item['commit'][:8]}]({commit_url}/{item['commit']})"]
             upstream = " · ".join(links)
             if item.get("cause"):
-                upstream = f"{upstream} — {item['cause']}"
+                upstream = f"{upstream} — {_escape_table_cell(item['cause'])}"
             if not item.get("cause"):
                 upstream = upstream or "—"
             # Adaptation column: never fall back to cause text — the two
             # columns serve different purposes.  If the adapter didn't write a
             # Change, show the files touched instead.
-            adapt = item.get("change") or "—"
+            adapt = _escape_table_cell(item.get("change") or "") or "—"
             parts.append(f"| {files_str} | {upstream} | {adapt} |")
         # Unattributed rows: each has full Cause/Change from the
         # description-fill agent.  Falls back to a catch-all row only if the
@@ -4982,10 +5083,12 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
             if links:
                 upstream = " · ".join(links)
                 if item.get("cause"):
-                    upstream = f"{upstream} — {item['cause']}"
+                    upstream = (f"{upstream} — "
+                                f"{_escape_table_cell(item['cause'])}")
             else:
-                upstream = item.get("cause") or "(unattributed)"
-            adapt = item.get("change") or "—"
+                upstream = _escape_table_cell(
+                    item.get("cause") or "(unattributed)")
+            adapt = _escape_table_cell(item.get("change") or "") or "—"
             parts.append(f"| {files_str} | {upstream} | {adapt} |")
         # Completeness guard: EVERY file in the cumulative patch must appear
         # in the description.  Files covered by neither step attribution nor
@@ -5017,6 +5120,19 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
         gate_e2e_line = _gate_e2e_summary()
         if gate_e2e_line:
             parts.extend(["### Gate e2e", "", gate_e2e_line, ""])
+
+        # Justified tooling-config exceptions that survived the guard (e.g. a
+        # new third-party stub gap in mypy.ini) must be visible to reviewers.
+        try:
+            justified = ci_config_guard.justified_changes(
+                ascend_path, self.state.original_ascend_ref)
+        except Exception:
+            justified = []
+        if justified:
+            parts.extend(["### Guarded config exceptions", ""])
+            for path, reason in justified:
+                parts.append(f"- `{path}`: {_escape_table_cell(reason)}")
+            parts.append("")
 
         rebase_line = _baseline_rebase_summary(self.state.baseline_rebase)
         if rebase_line:

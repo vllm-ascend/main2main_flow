@@ -123,11 +123,17 @@ pre-change behavior from memory.
   (BLOCKING in adapter-qa and the gate).
 - **CI / tooling configuration is not an adaptation surface.** Never edit
   `.pre-commit-config.yaml`, `.github/**` (except the two pointer files the
-  flow owns), `setup.cfg`, `tox.ini`, `.shellcheckrc`, or `tools/*.sh`.
-  A hook that hangs in this container is a flow-environment problem and the
-  flow suppresses it itself (`SKIP`); committing that change disables the
-  upstream repository's own linting, is reverted automatically, and fails
-  the push preflight.
+  flow owns), `setup.cfg`, `tox.ini`, `.shellcheckrc`, `tools/*.sh`, or
+  `mypy.ini`. A hook that hangs in this container is a flow-environment
+  problem and the flow suppresses it itself (`SKIP`); committing that change
+  disables the upstream repository's own linting, is reverted
+  automatically, and fails the push preflight. The ONE exception is a
+  genuine new third-party stub gap required by an upstream change: adding a
+  narrow per-module section to `mypy.ini` is allowed only with a
+  `; main2main-justification: <upstream commit/PR + concrete reason>`
+  comment; never add `[mypy]`, `numpy.*`, `vllm.*`, or `vllm_ascend.*`
+  suppressions (environment/numpy-version issues are flow-side, and moved
+  vllm modules must be followed, not ignored).
 - All branches of a version guard must have identical function signatures
 - **Imports of new upstream symbols must be guarded too** — a module-level
   `from vllm... import NewSymbol` crashes older fixed branches (v0.27.1) at

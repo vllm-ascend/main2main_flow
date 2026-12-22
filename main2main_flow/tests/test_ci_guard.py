@@ -33,6 +33,7 @@ from main2main_flow.scripts.utils.push_to_github import _force_squash, _git_push
 
 WF = ".github/workflows"
 PRECOMMIT = ".pre-commit-config.yaml"
+MYPY_INI = "mypy.ini"
 
 
 def _git(repo: Path, *args: str) -> None:
@@ -60,6 +61,10 @@ def _init_repo(repo: Path) -> str:
     (repo / PRECOMMIT).write_text(
         "repos:\n  - repo: local\n    hooks:\n"
         "      - id: actionlint\n        args: []\n", encoding="utf-8")
+    (repo / MYPY_INI).write_text(
+        "[mypy]\nwarn_unused_configs = True\n\n"
+        "[mypy-torch_npu.*]\nignore_missing_imports = True\n",
+        encoding="utf-8")
     (repo / "vllm_ascend").mkdir()
     (repo / "vllm_ascend" / "x.py").write_text("A = 1\n", encoding="utf-8")
     _git(repo, "add", "-A")
@@ -157,6 +162,7 @@ def test_guarded_keeps_dot_prefix_in_tooling_config_name() -> None:
     # ".pre-commit-config.yaml" and silently un-guards it.
     assert guard._guarded(PRECOMMIT)
     assert guard._guarded("./" + PRECOMMIT)
+    assert guard._guarded(MYPY_INI)
     assert guard._guarded(".github/workflows/a.yaml")
     assert not guard._guarded(".github/vllm-main-verified.commit")
     assert not guard._guarded("vllm_ascend/x.py")
@@ -359,3 +365,143 @@ def test_git_push_preflight_allows_clean_tree(tmp_path: Path,
 
     _git_push(repo, "main2main_auto_x", base_ref=base)
     assert pushed == ["main2main_auto_x"]
+
+
+# ---- mypy.ini: guarded by default, narrow justified exception channel ----
+
+def test_restore_reverts_unjustified_mypy_ini_suppression(tmp_path: Path) -> None:
+    # PR #27574's shape: global numpy suppression with no justification.
+    repo = tmp_path / "ascend"
+    _init_repo(repo)
+    original = (repo / MYPY_INI).read_text(encoding="utf-8")
+    snap = guard.snapshot(repo)
+    (repo / MYPY_INI).write_text(
+        original + "\n[mypy-numpy.*]\nfollow_imports = skip\n"
+        "follow_imports_for_stubs = True\n", encoding="utf-8")
+
+    touched = guard.restore(repo, snap, "test session")
+
+    assert touched == [MYPY_INI]
+    assert (repo / MYPY_INI).read_text(encoding="utf-8") == original
+
+
+def test_restore_allows_justified_third_party_mypy_section(
+        tmp_path: Path) -> None:
+    repo = tmp_path / "ascend"
+    _init_repo(repo)
+    snap = guard.snapshot(repo)
+    justified = (
+        (repo / MYPY_INI).read_text(encoding="utf-8")
+        + "\n; main2main-justification: upstream vllm#123 adds foo-dep "
+          "imports without stubs\n[mypy-foo_dep.*]\n"
+          "ignore_missing_imports = True\n")
+    (repo / MYPY_INI).write_text(justified, encoding="utf-8")
+
+    assert guard.restore(repo, snap, "test session") == []
+    assert (repo / MYPY_INI).read_text(encoding="utf-8") == justified
+    allowed, why = guard._mypy_ini_change_allowed(
+        snap[MYPY_INI].decode(), justified)
+    assert allowed and "foo-dep" in why
+    # Audit trail for the PR description lists the exception + reason.
+    audit = guard.justified_changes(repo, "HEAD")
+    assert [p for p, _ in audit] == [MYPY_INI]
+    assert "foo-dep" in audit[0][1]
+
+
+def test_restore_rejects_protected_mypy_section_even_with_justification(
+        tmp_path: Path) -> None:
+    repo = tmp_path / "ascend"
+    _init_repo(repo)
+    original = (repo / MYPY_INI).read_text(encoding="utf-8")
+    snap = guard.snapshot(repo)
+    for section in ("[mypy-numpy.*]", "[mypy-vllm.*]", "[mypy-vllm_ascend.*]"):
+        (repo / MYPY_INI).write_text(
+            original + f"\n; main2main-justification: upstream vllm#123 "
+            f"changed typing contract\n{section}\n"
+            "ignore_missing_imports = True\n", encoding="utf-8")
+        touched = guard.restore(repo, snap, "test session")
+        assert touched == [MYPY_INI], section
+        assert (repo / MYPY_INI).read_text(encoding="utf-8") == original
+
+
+def test_restore_rejects_global_mypy_and_disallowed_option(tmp_path: Path) -> None:
+    repo = tmp_path / "ascend"
+    _init_repo(repo)
+    original = (repo / MYPY_INI).read_text(encoding="utf-8")
+    snap = guard.snapshot(repo)
+    # Global [mypy] edit with justification is still blocked.
+    (repo / MYPY_INI).write_text(
+        original.replace("warn_unused_configs = True",
+                         "; main2main-justification: upstream vllm#123 "
+                         "needs global override\nwarn_unused_configs = False"),
+        encoding="utf-8")
+    assert guard.restore(repo, snap, "test session") == [MYPY_INI]
+
+    # Disallowed broad key in a third-party section is blocked.
+    (repo / MYPY_INI).write_text(
+        original + "\n; main2main-justification: upstream vllm#123 "
+        "needs silence\n[mypy-foo_dep.*]\nignore_errors = True\n",
+        encoding="utf-8")
+    assert guard.restore(repo, snap, "test session") == [MYPY_INI]
+    assert (repo / MYPY_INI).read_text(encoding="utf-8") == original
+
+
+def test_restore_rejects_mypy_ini_marker_without_concrete_reason(
+        tmp_path: Path) -> None:
+    repo = tmp_path / "ascend"
+    _init_repo(repo)
+    original = (repo / MYPY_INI).read_text(encoding="utf-8")
+    snap = guard.snapshot(repo)
+    for marker in ("; main2main-justification:\n",
+                   "; main2main-justification: short\n"):
+        (repo / MYPY_INI).write_text(
+            original + f"\n{marker}[mypy-foo_dep.*]\n"
+            "ignore_missing_imports = True\n", encoding="utf-8")
+        assert guard.restore(repo, snap, "test session") == [MYPY_INI]
+
+
+def test_strip_keeps_justified_mypy_edit_but_reverts_unjustified(
+        tmp_path: Path) -> None:
+    repo = tmp_path / "ascend"
+    _init_repo(repo)
+    original = (repo / MYPY_INI).read_text(encoding="utf-8")
+    justified = (
+        original + "\n; main2main-justification: upstream vllm#123 adds "
+        "third-party dependency without stubs\n[mypy-foo_dep.*]\n"
+        "ignore_missing_imports = True\n")
+    (repo / MYPY_INI).write_text(justified, encoding="utf-8")
+    assert guard.strip(repo, "squash") == []
+    assert (repo / MYPY_INI).read_text(encoding="utf-8") == justified
+
+    (repo / MYPY_INI).write_text(
+        justified + "\n[mypy-numpy.*]\nfollow_imports = skip\n",
+        encoding="utf-8")
+    assert guard.strip(repo, "squash") == [MYPY_INI]
+    # Unjustified protected hunk gets reverted to HEAD (original).
+    assert (repo / MYPY_INI).read_text(encoding="utf-8") == original
+
+
+def test_committed_mypy_violations_and_justification_audit(
+        tmp_path: Path) -> None:
+    repo = tmp_path / "ascend"
+    base = _init_repo(repo)
+    justified = (
+        (repo / MYPY_INI).read_text(encoding="utf-8")
+        + "\n; main2main-justification: upstream vllm#123 adds foo-dep "
+        "without stubs\n[mypy-foo_dep.*]\nignore_missing_imports = True\n")
+    (repo / MYPY_INI).write_text(justified, encoding="utf-8")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "justified tooling exception")
+
+    assert guard.committed_violations(repo, base) == []
+    justified_changes = guard.justified_changes(repo, base)
+    assert [p for p, _ in justified_changes] == [MYPY_INI]
+    assert "foo-dep" in justified_changes[0][1]
+
+    # A committed unjustified numpy suppression still trips the preflight.
+    (repo / MYPY_INI).write_text(
+        justified + "\n[mypy-numpy.*]\nfollow_imports = skip\n",
+        encoding="utf-8")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "unjustified suppression")
+    assert guard.committed_violations(repo, base) == [MYPY_INI]

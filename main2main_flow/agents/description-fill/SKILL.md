@@ -42,6 +42,9 @@ Files / Upstream vLLM change / vllm-ascend adaptation columns.
   require NPU/GPU.
 - Use `vllm_version_is("{release_tag}")` references in the Change field
   when the adaptation uses version guards.
+- Cause/Change are natural-language prose ONLY — never paste JSON evidence,
+  interface-assessment blocks, or code fences into them; the PR table
+  renders these fields verbatim in markdown cells.
 
 ## Output format
 

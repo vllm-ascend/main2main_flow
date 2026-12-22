@@ -93,7 +93,11 @@ on them alone — they are being calibrated before promotion to blocking.
    faithful to `{release_vllm_path}` (spot-check one guard against it), with
    main behavior in the `else` branch?
 5. Was any CI/tooling config edited (`.github/**`, `.pre-commit-config.yaml`,
-   `setup.cfg`, `tox.ini`, `tools/*.sh`)?
+   `setup.cfg`, `tox.ini`, `tools/*.sh`, `mypy.ini`)?  A `mypy.ini`
+   addition is a finding unless it adds a narrow third-party module section
+   for an upstream-required stub gap AND carries a concrete
+   `; main2main-justification:` comment; `[mypy]`, `numpy.*`, `vllm.*` and
+   `vllm_ascend.*` suppressions are findings even with a marker.
 6. Was a new environment variable added — a `VLLM_ASCEND_*` key in
    `vllm_ascend/envs.py`, or an `os.getenv("VLLM_ASCEND_...")` read
    elsewhere — to bridge a version, to pick a kernel, or to make a failing

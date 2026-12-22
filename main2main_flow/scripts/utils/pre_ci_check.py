@@ -484,6 +484,40 @@ def _mypy_base_dir() -> Path:
 
 _MYPY_VENV_LOCK = threading.Lock()
 
+# CI's lint image (Dockerfile.lint + ascendai/python:3.12) resolves numpy
+# 1.26.4.  Current triton-ascend nightly wheels (e.g. 3.6.0+dev20261215)
+# declare bare `numpy` instead of the old `numpy==1.26.4`, so the old
+# metadata-derived spec is empty; pin the lint venv to the known-good CI
+# default anyway (numpy 2.x stubs use PEP 695 `type` syntax that mypy 1.11.1
+# rejects under --python-version 3.10/3.11).  MAIN2MAIN_MYPY_NUMPY overrides.
+_LINT_NUMPY_SPEC_ENV = "MAIN2MAIN_MYPY_NUMPY"
+_DEFAULT_LINT_NUMPY_SPEC = "==1.26.4"
+
+
+def _lint_numpy_spec() -> str:
+    """numpy spec for the mypy lint venv, decoupled from triton metadata.
+
+    Prefer the CI-known-good numpy 1.26.4 when it satisfies triton-ascend's
+    constraint (and when the constraint is bare/empty).  Only a constraint
+    that excludes 1.26.4 (e.g. a future triton-ascend requiring numpy>=2)
+    falls back to the triton spec; numpy-stub syntax noise is then ignored
+    as an environment error in ``_check_mypy`` instead of letting an adapter
+    "fix" it by editing mypy.ini.
+    """
+    override = os.environ.get(_LINT_NUMPY_SPEC_ENV, "").strip()
+    if override:
+        return override
+    triton_spec = _triton_numpy_spec(label="mypy")
+    if not triton_spec:
+        return _DEFAULT_LINT_NUMPY_SPEC
+    try:
+        from packaging.specifiers import SpecifierSet
+        if SpecifierSet(triton_spec).contains("1.26.4"):
+            return _DEFAULT_LINT_NUMPY_SPEC
+    except Exception:
+        pass
+    return triton_spec
+
 
 def _ensure_mypy_venv(target_numpy_spec: str) -> tuple[Path | None, str]:
     """Create-or-reuse the persistent lint venv, serialized across threads.
@@ -711,7 +745,8 @@ def _check_mypy(repo: Path, vllm_path: str | Path | None = None,
                 targets: tuple[str, ...] | None = None,
                 filter_sigs: tuple[str, ...] | None = None,
                 python_versions: tuple[str, ...] | None = None,
-                apply_baseline: bool = True) -> dict:
+                apply_baseline: bool = True,
+                release_tag: str = "") -> dict:
     """Run mypy with the same core command and environment as vllm-ascend's CI.
 
     Mirrors the CI pre-commit job's "Run mypy" step: for each python version
@@ -769,28 +804,29 @@ def _check_mypy(repo: Path, vllm_path: str | Path | None = None,
 
     # CI's lint image runs mypy in a clean environment: no vllm package
     # installed (mypy uses PYTHONPATH for vllm source), numpy 1.26.4
-    # (constrained by triton-ascend's metadata, installed WITHOUT --no-deps).
+    # (the base image's preinstalled version; current triton-ascend nightly
+    # wheels declare only bare `numpy`, so metadata no longer pins it).
     #
     # main2main runner has vllm installed (target commit, for e2e) and numpy
-    # 2.x (workflow installs triton-ascend with --no-deps, skipping the numpy
-    # constraint).  This causes ~68 spurious mypy errors.
+    # 2.x (workflow installs triton-ascend with --no-deps / bare numpy allows
+    # the latest 2.x).  This causes spurious [var-annotated]/PEP 695 syntax
+    # errors in numpy stubs.
     #
     # Fix: run mypy inside a persistent venv with --system-site-packages
     # (inherits mypy, mypy.ini, triton-ascend, etc. from the system) holding
-    # only the numpy version that triton-ascend constrains (dynamically read
-    # from metadata, not hardcoded), and NO vllm (so mypy falls back to
-    # PYTHONPATH).  This reproduces the CI lint image's mypy environment;
+    # the CI-compatible numpy version (_lint_numpy_spec: 1.26.4 unless
+    # triton-ascend explicitly excludes it), and NO vllm (so mypy falls back
+    # to PYTHONPATH).  This reproduces the CI lint image's mypy environment;
     # unlike the temp venv it replaces, it is built once and reused across
     # pre_ci attempts and steps (_ensure_mypy_venv).
     #
     # Verified: venv + numpy==1.26.4 + no vllm + PYTHONPATH=vllm source
     #   -> 0 errors (matches clean lint image exactly).
-    target_numpy_spec = _triton_numpy_spec(label="mypy")
+    target_numpy_spec = _lint_numpy_spec()
 
     if not target_numpy_spec:
-        ts_print("[pre_ci] mypy: WARNING no triton-ascend numpy constraint found - "
-                 "using system numpy (may report spurious [var-annotated] errors, "
-                 "see known numpy 2.x issue)")
+        ts_print("[pre_ci] mypy: WARNING no CI-compatible numpy spec - "
+                 "using system numpy (numpy stub noise is still filtered)")
 
     # Persistent lint venv (created once, reused across attempts and steps).
     mypy_cmd = [mypy]  # default: use system mypy
@@ -916,8 +952,8 @@ def _check_mypy(repo: Path, vllm_path: str | Path | None = None,
     main_env, main_incremental = _cache_env(base_env, vllm_path or None,
                                             "main")
     main_vers = python_versions or ("3.10", "3.11", "3.12")
-    trees: list[tuple[str, dict[str, str], tuple[str, ...], bool]] = [
-        ("main", main_env, main_vers, main_incremental)]
+    trees: list[tuple[str, str, dict[str, str], tuple[str, ...], bool]] = [
+        ("main", "main", main_env, main_vers, main_incremental)]
     if vllm_release_path:
         release_abs = str(Path(vllm_release_path).resolve())
         release_env = base_env.copy()
@@ -932,12 +968,14 @@ def _check_mypy(repo: Path, vllm_path: str | Path | None = None,
         release_label = f"release({Path(vllm_release_path).name})"
         release_env, release_incremental = _cache_env(
             release_env, vllm_release_path, release_label)
-        trees.append((release_label, release_env, ("3.10",),
+        trees.append(("release", release_label, release_env, ("3.10",),
                       release_incremental))
         ts_print(f"[pre_ci] mypy: also checking against release tree: "
                  f"{release_abs}")
 
-    for tree_label, tree_env, py_vers, incremental_ok in trees:
+    guard_ignored_total = 0
+    numpy_noise_total = 0
+    for tree_kind, tree_label, tree_env, py_vers, incremental_ok in trees:
         for py_ver in py_vers:
             ts_print(f"[pre_ci] === mypy [{tree_label}] --python-version "
                      f"{py_ver} output begin ===")
@@ -990,9 +1028,35 @@ def _check_mypy(repo: Path, vllm_path: str | Path | None = None,
             ts_print(output.strip())
             ts_print(f"[pre_ci] === mypy [{tree_label}] output end "
                      f"(py={py_ver}, exit={r.returncode}) ===")
+            guard_ignored_here = _version_guarded_import_noise_lines(
+                repo, output, tree_kind, release_tag)
+            if guard_ignored_here:
+                ignored_set = set(guard_ignored_here)
+                output = "\n".join(
+                    ln for ln in output.splitlines()
+                    if ln.strip() not in ignored_set)
+                guard_ignored_total += len(guard_ignored_here)
+                ts_print(f"[pre_ci] mypy [{unit}]: ignored "
+                         f"{len(guard_ignored_here)} version-guarded import "
+                         f"error(s) from the inactive branch")
             env_noise_total += sum(
                 1 for ln in output.splitlines()
                 if _is_env_noise_mypy_line(ln.strip(), env_modules))
+            numpy_noise_here = [
+                ln.strip() for ln in output.splitlines()
+                if _is_numpy_stub_syntax_noise(ln.strip())]
+            if numpy_noise_here:
+                ignored_numpy = set(numpy_noise_here)
+                output = "\n".join(
+                    ln for ln in output.splitlines()
+                    if ln.strip() not in ignored_numpy)
+                env_noise_total += len(numpy_noise_here)
+                numpy_noise_total += len(numpy_noise_here)
+                ts_print(f"[pre_ci] mypy [{unit}]: ignored "
+                         f"{len(numpy_noise_here)} numpy stub syntax "
+                         f"error(s) (environment mismatch, e.g. mypy 1.11.1 "
+                         f"vs numpy 2.x stubs under --python-version "
+                         f"{py_ver})")
             all_output.append(f"--- [{tree_label}] python {py_ver} "
                               f"(exit={r.returncode}) ---\n{output}")
             if filter_sigs is not None:
@@ -1094,6 +1158,11 @@ def _check_mypy(repo: Path, vllm_path: str | Path | None = None,
 
     env_note = (f"; {len(env_ignored)} environment-shaped error(s) ignored"
                 if env_ignored else "")
+    extra_ignored = guard_ignored_total + numpy_noise_total
+    if extra_ignored:
+        env_note += (f"; {guard_ignored_total} version-guarded import "
+                     f"error(s) and {numpy_noise_total} numpy stub syntax "
+                     f"error(s) ignored")
     if all_violations:
         ts_print(f"\n[pre_ci] mypy: {len(all_violations)} unique issue(s):")
         for v in all_violations[:20]:
@@ -1104,7 +1173,7 @@ def _check_mypy(repo: Path, vllm_path: str | Path | None = None,
                 "detail": f"{len(all_violations)} mypy issue(s) "
                           f"({', '.join(failed_units)}){env_note}",
                 "harness_error": False}
-    if ignored or env_ignored:
+    if ignored or env_ignored or extra_ignored:
         if ignored:
             ts_print(f"\n[pre_ci] mypy: ignoring {ignored} pre-existing "
                      f"baseline issue(s)")
@@ -1112,9 +1181,10 @@ def _check_mypy(repo: Path, vllm_path: str | Path | None = None,
             clean_detail = (f"mypy clean after ignoring {ignored} "
                             f"pre-existing baseline issue(s){env_note} "
                             f"({', '.join(failed_units)})")
-        else:
-            clean_detail = (f"mypy clean after ignoring {len(env_ignored)} "
-                            f"environment-shaped error(s) "
+        elif env_ignored or extra_ignored:
+            clean_detail = (f"mypy clean after ignoring "
+                            f"{len(env_ignored) + extra_ignored} "
+                            f"environment-shaped error(s){env_note} "
                             f"({', '.join(failed_units)})")
         return {"violations": [], "detail": clean_detail,
                 "harness_error": False}
@@ -1303,6 +1373,150 @@ def _is_env_noise_mypy_line(line: str, modules: set[str]) -> bool:
     if not modules or not any(code in line for code in _MYPY_ENV_CODES):
         return False
     return bool(set(_MYPY_QUOTED_MODULE_RE.findall(line)) & modules)
+
+
+_NUMPY_STUB_ERROR_RE = re.compile(
+    r"(?:^|[/\\])numpy[/\\][^:]*\.pyi?:\d+:(?:\d+:)?\s*error:")
+_NUMPY_STUB_SYNTAX_HINT_RE = re.compile(
+    r"(\[syntax\]|PEP\s*695|type statement|Python 3\.12)", re.IGNORECASE)
+
+
+def _is_numpy_stub_syntax_noise(line: str) -> bool:
+    """True for mypy errors inside numpy's own stubs under an older target.
+
+    numpy 2.x ships PEP 695 ``type X = ...`` aliases in its .pyi files;
+    mypy 1.11.1 with --python-version 3.10/3.11 rejects them.  That is an
+    environment mismatch (CI's lint image resolves numpy 1.26.4), never an
+    adaptation finding — it must not push the adapter to edit mypy.ini.
+    """
+    return bool(_NUMPY_STUB_ERROR_RE.search(line)
+                and _NUMPY_STUB_SYNTAX_HINT_RE.search(line))
+
+
+_MYPY_ERROR_LINE_RE = re.compile(
+    r"^(.+\.pyi?):(\d+):(?:\d+:)?\s*error:\s*(.*)$")
+_MYPY_VERSION_GUARDED_CODES = (
+    "[import-not-found]", "[import-untyped]", "[attr-defined]",
+    "[name-defined]",
+)
+
+
+def _is_version_guard_call(node: ast.AST, release_tag: str) -> bool:
+    if not (isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "vllm_version_is"
+            and len(node.args) == 1):
+        return False
+    arg = node.args[0]
+    if not (isinstance(arg, ast.Constant) and isinstance(arg.value, str)):
+        return False
+    return not release_tag or arg.value == release_tag
+
+
+def _version_guard_ranges(source: str,
+                          release_tag: str) -> list[tuple[int, int, str]]:
+    """Line intervals for branches of ``if vllm_version_is(...)`` blocks.
+
+    Each tuple is ``(start, end, active_tree)`` where *active_tree* is
+    "release" for the body of a positive guard and "main" for its else
+    branch (reversed for ``not vllm_version_is(...)``).  A line inside a
+    release-only branch does not exist as a contract break while checking
+    the main vllm tree (its imports legitimately name old modules), and
+    vice versa for the release tree.
+    """
+    try:
+        tree = ast.parse(source)
+    except (SyntaxError, ValueError):
+        return []
+    ranges: list[tuple[int, int, str]] = []
+
+    def mark(stmts: list[ast.stmt], kind: str) -> None:
+        if not stmts:
+            return
+        start = min(stmt.lineno for stmt in stmts)
+        end = max(getattr(stmt, "end_lineno", None) or stmt.lineno
+                  for stmt in stmts)
+        ranges.append((start, end, kind))
+
+    class _Visitor(ast.NodeVisitor):
+        def visit_If(self, node: ast.If) -> None:
+            kind: str | None = None
+            test = node.test
+            if _is_version_guard_call(test, release_tag):
+                kind = "release"
+            elif (isinstance(test, ast.UnaryOp)
+                  and isinstance(test.op, ast.Not)
+                  and _is_version_guard_call(test.operand, release_tag)):
+                kind = "main"
+            if kind is not None:
+                mark(node.body, kind)
+                mark(node.orelse, "main" if kind == "release" else "release")
+            for child in ast.iter_child_nodes(node):
+                self.visit(child)
+
+    _Visitor().visit(tree)
+    return ranges
+
+
+def _version_branch_for_line(ranges: list[tuple[int, int, str]],
+                             line_no: int) -> str | None:
+    matches = [r for r in ranges if r[0] <= line_no <= r[1]]
+    if not matches:
+        return None
+    return min(matches, key=lambda r: (r[1] - r[0], -r[0]))[2]
+
+
+def _version_guarded_import_noise_lines(
+        repo: Path, output: str, tree_kind: str,
+        release_tag: str) -> list[str]:
+    """Mypy error lines that are imports in the *inactive* version branch.
+
+    Changed tests/examples are checked against BOTH the main and release
+    vllm trees.  A ``if vllm_version_is("<tag>"): from old.path import x
+    else: from new.path import x`` guard legitimately names a module absent
+    from the other tree; without this filter the adapter had to sprinkle
+    ``# type: ignore[import-not-found]`` over tests (contradicting the
+    adapter SKILL rule to delete such ignores).  Only import/name-resolution
+    codes on lines inside the inactive branch are dropped; every other
+    error stays.
+    """
+    if tree_kind not in ("main", "release"):
+        return []
+    inactive = "release" if tree_kind == "main" else "main"
+    cache: dict[Path, list[tuple[int, int, str]]] = {}
+    ignored: list[str] = []
+    for raw in output.splitlines():
+        stripped = raw.strip()
+        if not stripped:
+            continue
+        if not any(code in stripped
+                   for code in _MYPY_VERSION_GUARDED_CODES):
+            continue
+        m = _MYPY_ERROR_LINE_RE.match(stripped)
+        if not m:
+            continue
+        line_no = int(m.group(2))
+        path = Path(m.group(1))
+        candidates = [path] if path.is_absolute() else [repo / path]
+        file_path = next((c for c in candidates if c.is_file()), None)
+        if file_path is None:
+            continue
+        try:
+            key = file_path.resolve()
+        except OSError:
+            continue
+        if key not in cache:
+            try:
+                source = file_path.read_text(encoding="utf-8",
+                                             errors="replace")
+            except OSError:
+                cache[key] = []
+            else:
+                cache[key] = _version_guard_ranges(source, release_tag)
+        branch = _version_branch_for_line(cache[key], line_no)
+        if branch == inactive:
+            ignored.append(stripped)
+    return ignored
 
 
 def _base_import_baseline_enabled() -> bool:
@@ -2190,7 +2404,8 @@ def run_check(ascend_path: str | Path, release_tag: str,
         # the tree.
         with ThreadPoolExecutor(max_workers=2) as pool:
             fut_mypy = pool.submit(_check_mypy, repo, vllm_path,
-                                   vllm_release_path)
+                                   vllm_release_path,
+                                   release_tag=release_tag)
             fut_ut = pool.submit(_check_ut, repo, vllm_path)
             mypy = fut_mypy.result()
             ut = fut_ut.result()

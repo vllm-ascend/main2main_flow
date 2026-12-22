@@ -112,8 +112,9 @@ def test_run_check_release_path_threaded_to_mypy_and_imports(
     _init_repo(repo)
     seen: dict[str, tuple] = {}
 
-    def fake_mypy(repo_arg, vllm_arg, release_arg=None):
+    def fake_mypy(repo_arg, vllm_arg, release_arg=None, **kwargs):
         seen["mypy"] = (vllm_arg, release_arg)
+        seen["mypy_release_tag"] = kwargs.get("release_tag")
         return {"violations": [], "detail": "mypy clean"}
 
     def fake_imports(repo_arg, vllm_arg, release_arg=None, **kwargs):
@@ -559,6 +560,10 @@ def _install_fake_mypy(monkeypatch, results):
     monkeypatch.setattr(pre_ci_check.shutil, "which", lambda _: "/usr/bin/mypy")
     monkeypatch.setattr(pre_ci_check, "_triton_numpy_spec",
                         lambda label="mypy": "")
+    # The lint venv now always exists (default numpy==1.26.4 pin); keep
+    # these unit tests on the system-mypy path without building a real venv.
+    monkeypatch.setattr(pre_ci_check, "_ensure_mypy_venv",
+                        lambda spec: (None, ""))
     monkeypatch.setattr(pre_ci_check.subprocess, "run", fake_run)
     return calls
 
@@ -1290,4 +1295,124 @@ def test_gate_reduced_round_runs_ut_lanes_serially(monkeypatch, tmp_path):
     assert passed and errs == []
     assert len(calls) == 1
     assert calls[0]["kwargs"].get("lanes_parallel") is False
+
+
+# --- lint numpy pin: decoupled from triton-ascend's bare numpy ------------
+
+def test_lint_numpy_spec_defaults_to_ci_known_good_pin(monkeypatch) -> None:
+    monkeypatch.delenv("MAIN2MAIN_MYPY_NUMPY", raising=False)
+    # Current triton-ascend nightly declares bare `numpy` -> _triton_numpy_spec
+    # returns "".  The lint venv must still pin the CI-known-good 1.26.4.
+    monkeypatch.setattr(pre_ci_check, "_triton_numpy_spec",
+                        lambda label="mypy": "")
+    assert pre_ci_check._lint_numpy_spec() == "==1.26.4"
+    # A loose constraint that admits 1.26.4 still picks the CI pin (not 2.x).
+    monkeypatch.setattr(pre_ci_check, "_triton_numpy_spec",
+                        lambda label="mypy": ">=1.26.4,<2.1")
+    assert pre_ci_check._lint_numpy_spec() == "==1.26.4"
+    # Only a constraint that excludes 1.26.4 falls back to the triton spec.
+    monkeypatch.setattr(pre_ci_check, "_triton_numpy_spec",
+                        lambda label="mypy": ">=2.0")
+    assert pre_ci_check._lint_numpy_spec() == ">=2.0"
+    monkeypatch.setenv("MAIN2MAIN_MYPY_NUMPY", "==2.0.0")
+    assert pre_ci_check._lint_numpy_spec() == "==2.0.0"
+
+
+def test_check_mypy_always_uses_lint_venv_even_without_triton_spec(
+        monkeypatch, tmp_path: Path) -> None:
+    repo, vllm = _mypy_repo(tmp_path)
+    _install_fake_mypy(monkeypatch, [("", 0)])
+    specs: list[str] = []
+
+    def fake_ensure(spec: str):
+        specs.append(spec)
+        return None, ""
+
+    monkeypatch.setattr(pre_ci_check, "_ensure_mypy_venv", fake_ensure)
+    result = pre_ci_check._check_mypy(repo, vllm, fresh_cache=True,
+                                      python_versions=("3.10",))
+    assert result["violations"] == []
+    assert specs == ["==1.26.4"]
+
+
+def test_check_mypy_ignores_numpy_stub_pep695_syntax_noise(
+        monkeypatch, tmp_path: Path) -> None:
+    repo, vllm = _mypy_repo(tmp_path)
+    numpy_err = (
+        "/opt/venv/lib/python3.10/site-packages/numpy/_typing/_shape.pyi:10: "
+        "error: Type statement is only supported in Python 3.12 and greater "
+        " [syntax]")
+    _install_fake_mypy(monkeypatch, [(numpy_err, 1)])
+    result = pre_ci_check._check_mypy(repo, vllm, fresh_cache=True,
+                                      python_versions=("3.10",))
+    assert result["violations"] == []
+    assert "numpy stub syntax" in result["detail"]
+
+    real = ("vllm_ascend/x.py:2: error: Need more than 2 values to unpack "
+            "[misc]")
+    _install_fake_mypy(monkeypatch, [(numpy_err + "\n" + real, 1)])
+    result = pre_ci_check._check_mypy(repo, vllm, fresh_cache=True,
+                                      python_versions=("3.10",))
+    assert result["violations"] == [real]
+
+
+# --- version-guarded test imports are not errors on the other vLLM tree ----
+
+_GUARDED_TEST_SOURCE = (
+    'from vllm_ascend.utils import vllm_version_is\n'
+    'if vllm_version_is("0.35.0"):\n'
+    '    from vllm.v1.worker import cp_utils\n'
+    'else:\n'
+    '    from vllm.v1.worker.gpu import cp_utils\n'
+)
+
+
+def _guarded_test_repo(tmp_path: Path) -> tuple[Path, Path]:
+    repo, vllm = _mypy_repo(tmp_path)
+    p = repo / "tests" / "ut" / "test_guard.py"
+    p.parent.mkdir(parents=True)
+    p.write_text(_GUARDED_TEST_SOURCE, encoding="utf-8")
+    return repo, vllm
+
+
+def test_check_mypy_ignores_inactive_version_branch_import_error(
+        monkeypatch, tmp_path: Path) -> None:
+    repo, vllm = _guarded_test_repo(tmp_path)
+    release_err = (
+        'tests/ut/test_guard.py:3: error: Module "vllm.v1.worker" has no '
+        'attribute "cp_utils"  [attr-defined]')
+    _install_fake_mypy(monkeypatch, [(release_err, 1)])
+    result = pre_ci_check._check_mypy(
+        repo, vllm, fresh_cache=True, targets=("tests/ut/test_guard.py",),
+        python_versions=("3.10",), release_tag="0.35.0")
+    assert result["violations"] == []
+    assert "version-guarded import" in result["detail"]
+
+    main_err = (
+        'tests/ut/test_guard.py:5: error: Module "vllm.v1.worker.gpu" has no '
+        'attribute "cp_utils"  [attr-defined]')
+    _install_fake_mypy(monkeypatch, [(main_err, 1)])
+    result = pre_ci_check._check_mypy(
+        repo, vllm, fresh_cache=True, targets=("tests/ut/test_guard.py",),
+        python_versions=("3.10",), release_tag="0.35.0")
+    assert result["violations"] == [main_err]
+
+
+def test_check_mypy_ignores_inactive_branch_on_release_tree(
+        monkeypatch, tmp_path: Path) -> None:
+    repo, vllm = _guarded_test_repo(tmp_path)
+    release = tmp_path / "vllm-release"
+    _init_repo(release)
+    main_branch_err = (
+        'tests/ut/test_guard.py:5: error: Module "vllm.v1.worker.gpu" has no '
+        'attribute "cp_utils"  [attr-defined]')
+    # main tree call is clean; release tree sees the main-branch import error
+    # (inactive on the release lane) and must ignore it.
+    _install_fake_mypy(monkeypatch, [("", 0), (main_branch_err, 1)])
+    result = pre_ci_check._check_mypy(
+        repo, vllm, vllm_release_path=release, fresh_cache=True,
+        targets=("tests/ut/test_guard.py",), python_versions=("3.10",),
+        release_tag="0.35.0")
+    assert result["violations"] == []
+    assert "version-guarded import" in result["detail"]
 

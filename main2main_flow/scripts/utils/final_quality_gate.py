@@ -43,12 +43,12 @@ from main2main_flow.scripts.utils.pre_ci_check import (
     _check_ut,
     _ensure_mypy_venv,
     _full_import_scan_enabled,
+    _lint_numpy_spec,
 )
 from main2main_flow.scripts.utils.security_shapes import gate_security_shapes
 from main2main_flow.scripts.utils.ut_check import (
     _free_fixed_ut_ports,
     _in_use_ports_from_text,
-    _triton_numpy_spec,
 )
 from main2main_flow.scripts.utils.utils import (
     PRE_CI_FORMAT_AUTOFIX_FILE,
@@ -124,7 +124,7 @@ def _warm_mypy_venv(needed: bool) -> None:
     if not needed:
         return
     try:
-        _ensure_mypy_venv(_triton_numpy_spec(label="mypy"))
+        _ensure_mypy_venv(_lint_numpy_spec())
     except Exception as exc:  # noqa: BLE001 — never fail the gate here
         ts_print(f"[final_quality_gate] mypy venv pre-warm skipped: {exc}")
 
@@ -304,6 +304,7 @@ def run_final_quality_gate(
             vllm_release_path if mypy_release else None,
             fresh_cache=fresh_mypy,
             python_versions=mypy_versions,
+            release_tag=release_tag,
         )
 
     def _run_test_imports() -> dict:
@@ -323,6 +324,7 @@ def run_final_quality_gate(
             targets=("examples", "tests"),
             filter_sigs=_VLLM_MISSING_MODULE_SIGS,
             python_versions=("3.10",),
+            release_tag=release_tag,
         )
 
     def _run_imports_scan() -> dict:

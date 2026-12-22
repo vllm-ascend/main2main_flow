@@ -552,6 +552,7 @@ upstream CI stays the only test executor — the watcher runs no tests itself.
 | `MAIN2MAIN_E2E_STOPLOSS_ROUNDS` | Consecutive e2e rounds allowed to report the same failing set before the step is abandoned (default `3`; `2` restores the old rule). |
 | `MAIN2MAIN_E2E_CONFIRM_FULL` | `0` skips the full-allowlist confirmation round after a green reduced fix round (default `1`; the final gate then is the only sweep). |
 | `MAIN2MAIN_MYPY_VENV` | Persistent mypy lint venv directory (default: `<workspace>/mypy_venv`; built once, rebuilt when triton-ascend's numpy constraint moves). |
+| `MAIN2MAIN_MYPY_NUMPY` | Override the numpy spec installed in the mypy lint venv (default `==1.26.4`: current triton-ascend nightly declares bare `numpy`, so the flow pins the CI lint image's known-good numpy; numpy 2.x stub PEP 695 syntax errors under `--python-version 3.10/3.11` are also ignored as environment noise instead of letting an adapter edit `mypy.ini`). |
 
 ## Conventions
 

@@ -717,6 +717,56 @@ def test_gate_e2e_summary_line(tmp_path, monkeypatch):
     assert flow_mod._gate_e2e_summary() == ""
 
 
+def test_gate_e2e_records_vllm_commit_and_flags_checkout_mismatch(
+        monkeypatch, tmp_path):
+    f = _gate_e2e_flow(monkeypatch, tmp_path)
+    (tmp_path / ".git").mkdir()
+    old_git = flow_mod.run_git
+
+    def fake_git(*args, **kw):
+        if len(args) >= 2 and args[1] == "rev-parse":
+            return "99330f377dc502ffdfeec5a9912aa884f61cf871\n"
+        return old_git(*args, **kw)
+
+    monkeypatch.setattr(flow_mod, "run_git", fake_git)
+    _script_run_tests(monkeypatch, f, [
+        _rt_result(dict([_suite(CASE_A, "passed"), _suite(CASE_B, "passed"),
+                         _suite(CASE_C, "passed")]))])
+    out = f._run_gate_e2e(tmp_path / "quality_gate")
+    assert out["status"] == "passed"
+    assert out["vllm_commit"] == "bbb"
+    assert out["vllm_commit_actual"] == \
+        "99330f377dc502ffdfeec5a9912aa884f61cf871"
+    assert out["vllm_commit_mismatch"] is True
+    saved = _read_result(tmp_path)
+    assert saved["vllm_commit"] == "bbb"
+    assert saved["vllm_commit_actual"].startswith("99330f37")
+
+
+def test_gate_e2e_summary_line_reports_vllm_commit_and_mismatch(
+        tmp_path, monkeypatch):
+    monkeypatch.setattr(flow_mod, "WORKSPACE_DIR", tmp_path)
+    gate_dir = tmp_path / "quality_gate"
+    gate_dir.mkdir(parents=True)
+    (gate_dir / GATE_E2E_RESULT_FILE).write_text(json.dumps({
+        "status": "passed", "cases_total": 28, "rounds": [{}],
+        "vllm_commit": "628f5ce85be7dcb296b5d41c1b665ebff0ddea93",
+        "final": {}}), encoding="utf-8")
+    line = flow_mod._gate_e2e_summary()
+    assert "vLLM main `628f5ce8`" in line
+    assert "mismatch" not in line
+
+    (gate_dir / GATE_E2E_RESULT_FILE).write_text(json.dumps({
+        "status": "passed", "cases_total": 28, "rounds": [{}],
+        "vllm_commit": "628f5ce85be7dcb296b5d41c1b665ebff0ddea93",
+        "vllm_commit_actual": "99330f377dc502ffdfeec5a9912aa884f61cf871",
+        "vllm_commit_mismatch": True,
+        "final": {}}), encoding="utf-8")
+    line = flow_mod._gate_e2e_summary()
+    assert "checkout mismatch" in line
+    assert "99330f37" in line
+
+
 # ---- gate-loop routing: verdicts become blocking / non-blocking ----
 
 def _loop_flow(monkeypatch, tmp_path):
