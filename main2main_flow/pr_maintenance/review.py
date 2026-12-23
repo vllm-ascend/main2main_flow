@@ -77,15 +77,56 @@ def drop_ci_changes(workspace: Path, snapshot: dict[str, bytes],
     return sorted(set(touched) | set(leftovers))
 
 
+def _item_status(item: dict) -> str:
+    """Normalize one resolution item's status (default: needs-discussion)."""
+    raw = item.get("status")
+    status = str(raw).strip().lower() if raw is not None else ""
+    return status or "needs-discussion"
+
+
+def _index_resolution_items(resolution: dict) -> dict[str, dict]:
+    """Index the agent's per-item report by normalized item id."""
+    indexed: dict[str, dict] = {}
+    for item in resolution.get("items", []):
+        if not isinstance(item, dict):
+            continue
+        raw_id = item.get("id")
+        if raw_id is None:
+            continue
+        key = str(raw_id).strip()
+        if key:
+            indexed[key] = item
+    return indexed
+
+
+def _lookup_item(items: dict[str, dict], *candidates) -> tuple[dict, str]:
+    """Return the first item matching one of *candidates* and its key.
+
+    The primary candidate is the finding id / human ``thread_id``.  The
+    fallbacks are the underlying comment ids: the agent sees those in the same
+    thread JSON and sometimes reports them instead of the GraphQL node id.
+    """
+    for candidate in candidates:
+        if candidate is None:
+            continue
+        key = str(candidate).strip()
+        if key and key in items:
+            return items[key], key
+    return {}, ""
+
+
 def publish_review_outcome(
     pr: int, findings: list[dict], threads: list[dict], resolution: dict, new_sha: str, actor: str
 ) -> None:
     """Reply to every item, resolve handled threads and request a re-review."""
-    items = {item.get("id"): item for item in resolution.get("items", []) if isinstance(item, dict)}
+    items = _index_resolution_items(resolution)
+    used: set[str] = set()
     if items:
         for finding in findings:
-            item = items.get(finding.get("id"), {})
-            status = item.get("status", "needs-discussion")
+            item, key = _lookup_item(items, finding.get("id"), finding.get("comment_id"))
+            if key:
+                used.add(key)
+            status = _item_status(item)
             note = item.get("note", "")
             if finding.get("comment_id"):
                 reply_to_comment(
@@ -94,14 +135,47 @@ def publish_review_outcome(
                     f"[Bot]: {status} in `{new_sha}`. {note}".strip(),
                 )
         for thread in threads:
-            item = items.get(thread["thread_id"], {})
-            status = item.get("status", "needs-discussion")
-            note = item.get("note", "")
             last = thread["comments"][-1]
+            comment_ids = [last.get("id")] + [
+                comment.get("id") for comment in thread.get("comments", [])
+            ]
+            item, key = _lookup_item(items, thread["thread_id"], *comment_ids)
+            if key:
+                used.add(key)
+            status = _item_status(item)
+            note = item.get("note", "")
             if last.get("id"):
                 reply_to_comment(pr, last["id"], f"[Bot]: {status} in `{new_sha}`. {note}".strip())
             if status == "fixed":
                 resolve_thread(thread["thread_id"])
+
+    # A malformed per-item report must not hide behind the agent's prose
+    # summary: PR 27819 got "Addressed all four human review threads" as the
+    # /review body while every thread reply defaulted to needs-discussion with
+    # no note and no thread was resolved.  Keep the safe default (never
+    # resolve without an explicit fixed item) but make the mismatch loud.
+    requested = bool(findings or threads)
+    missing_report = requested and not items
+    unmatched_report = requested and bool(items) and not used
+    if missing_report:
+        print(
+            "[main2main-pr] the agent wrote no per-item resolution items; every "
+            "finding and human thread defaults to needs-discussion",
+            file=sys.stderr,
+        )
+    if unmatched_report:
+        print(
+            "[main2main-pr] the agent's resolution items matched none of the requested "
+            f"ids (items: {', '.join(sorted(items))}); every per-item reply defaults to "
+            "needs-discussion and no thread is resolved",
+            file=sys.stderr,
+        )
+    unknown = sorted(set(items) - used)
+    if unknown and used:
+        print(
+            f"[main2main-pr] resolution items with unknown ids ignored: {', '.join(unknown)}",
+            file=sys.stderr,
+        )
 
     summary = resolution.get("summary", "")
     ids = [finding["id"] for finding in findings if finding.get("id")]
@@ -114,6 +188,13 @@ def publish_review_outcome(
         body = "/review"
         if summary:
             body += f"\n\n{summary}"
+        if missing_report or unmatched_report:
+            body += (
+                "\n\n[Bot]: warning — the agent's per-item status report did not "
+                "match the findings/threads in this round, so any per-item replies "
+                "defaulted to `needs-discussion` and no thread was resolved. "
+                "Review the commit and resolve the handled threads manually."
+            )
         comment(pr, body)
     elif summary:
         comment(pr, summary)
@@ -142,7 +223,7 @@ def _report_unchanged_tree(
     claimed = [
         item.get("id", "?")
         for item in resolution.get("items", [])
-        if isinstance(item, dict) and item.get("status") == "fixed"
+        if isinstance(item, dict) and _item_status(item) == "fixed"
     ]
     if claimed:
         body = (
@@ -345,7 +426,7 @@ def resolve_review(pr: int, workspace: Path, findings: tuple[str, ...], actor: s
         claimed = [
             item.get("id", "?")
             for item in resolution.get("items", [])
-            if isinstance(item, dict) and item.get("status") == "fixed"
+            if isinstance(item, dict) and _item_status(item) == "fixed"
         ]
         if claimed:
             return _report_unchanged_tree(pr, workspace, entry, result, resolution)

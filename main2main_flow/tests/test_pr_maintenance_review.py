@@ -71,6 +71,13 @@ def test_build_prompt_mentions_every_item():
     assert "resolution.json" in prompt
 
 
+def test_build_prompt_requires_exact_ids_and_complete_items():
+    prompt = agent.build_prompt([finding("F001")], [{"thread_id": "PRRT_abc", "comments": []}])
+    assert 'exact "thread_id" value' in prompt
+    assert "do not omit items while the" in prompt
+    assert "summary must not claim an item was addressed unless its item is fixed" in prompt
+
+
 def test_build_prompt_names_the_workspace_and_forbids_commits(tmp_path):
     prompt = agent.build_prompt([finding("F001")], [], workspace=tmp_path)
     assert str(tmp_path) in prompt
@@ -196,6 +203,67 @@ def test_publish_review_outcome_adds_the_label_when_disabled(monkeypatch):
 
     assert ("label", policy.AI_REVIEW_LABEL) in calls
     assert any(kind == "comment" and body.startswith("/review") for kind, body in calls)
+
+
+def test_publish_review_outcome_matches_thread_by_comment_id(monkeypatch):
+    calls = []
+    monkeypatch.setattr(review, "reply_to_comment", lambda pr, cid, body: calls.append(("reply", cid, body)))
+    monkeypatch.setattr(review, "resolve_thread", lambda tid: calls.append(("resolve", tid)))
+    monkeypatch.setattr(review, "comment", lambda pr, body: calls.append(("comment", body)))
+    monkeypatch.setattr(review, "add_label", lambda pr, label: calls.append(("label", label)))
+    monkeypatch.setattr(review, "ai_review_enabled", lambda pr: True)
+
+    threads = [{"thread_id": "PRRT_1", "comments": [{"id": 12, "author": "alice", "body": "x"}]}]
+    resolution = {
+        "items": [{"id": "12", "status": "Fixed", "note": "done"}],
+        "summary": "fixed it",
+    }
+    review.publish_review_outcome(1, [], threads, resolution, "deadbeef", "alice")
+
+    assert ("reply", 12, "[Bot]: fixed in `deadbeef`. done") in calls
+    assert ("resolve", "PRRT_1") in calls
+    bodies = [entry[1] for entry in calls if entry[0] == "comment"]
+    assert bodies and "warning" not in bodies[0]
+
+
+def test_publish_review_outcome_warns_when_items_match_nothing(monkeypatch, capsys):
+    calls = []
+    monkeypatch.setattr(review, "reply_to_comment", lambda pr, cid, body: calls.append(("reply", cid, body)))
+    monkeypatch.setattr(review, "resolve_thread", lambda tid: calls.append(("resolve", tid)))
+    monkeypatch.setattr(review, "comment", lambda pr, body: calls.append(("comment", body)))
+    monkeypatch.setattr(review, "add_label", lambda pr, label: None)
+    monkeypatch.setattr(review, "ai_review_enabled", lambda pr: True)
+
+    threads = [{"thread_id": "PRRT_1", "comments": [{"id": 12, "author": "alice", "body": "x"}]}]
+    resolution = {
+        "items": [{"id": "thread-1", "status": "fixed", "note": "done"}],
+        "summary": "Addressed all four human review threads",
+    }
+    review.publish_review_outcome(1, [], threads, resolution, "deadbeef", "alice")
+
+    assert ("reply", 12, "[Bot]: needs-discussion in `deadbeef`.") in calls
+    assert not any(entry == "resolve" for entry in calls)
+    body = [entry[1] for entry in calls if entry[0] == "comment"][0]
+    assert body.startswith("/review")
+    assert "warning" in body and "did not match" in body
+    assert "matched none of the requested ids" in capsys.readouterr().err
+
+
+def test_publish_review_outcome_warns_when_items_are_missing(monkeypatch, capsys):
+    calls = []
+    monkeypatch.setattr(review, "reply_to_comment", lambda pr, cid, body: calls.append(("reply", cid, body)))
+    monkeypatch.setattr(review, "resolve_thread", lambda tid: calls.append(("resolve", tid)))
+    monkeypatch.setattr(review, "comment", lambda pr, body: calls.append(("comment", body)))
+    monkeypatch.setattr(review, "add_label", lambda pr, label: None)
+    monkeypatch.setattr(review, "ai_review_enabled", lambda pr: True)
+
+    threads = [{"thread_id": "PRRT_1", "comments": [{"id": 12, "author": "alice", "body": "x"}]}]
+    review.publish_review_outcome(1, [], threads, {"summary": "did it"}, "deadbeef", "alice")
+
+    assert not any(entry[0] == "reply" for entry in calls)
+    body = [entry[1] for entry in calls if entry[0] == "comment"][0]
+    assert "warning" in body
+    assert "wrote no per-item resolution items" in capsys.readouterr().err
 
 
 # --- resolve_review orchestration ---
