@@ -6,7 +6,16 @@
     Collect the failing jobs of the PR head (round 1) or of the previous
     round's targeted-verification run (round 2+), fetch their logs and
     ``selected-test-logs-*`` artifacts, and classify them with the daily
-    watcher's signatures.  Only the newest attempt of each check name is
+    watcher's signatures.  When the current head has no CI verdict yet
+    (another command pushed a new head without re-arming CI), round 1 falls
+    back to the PR's latest ``ci-gate`` failure report (the failing suite runs
+    it links) and repairs that evidence on the current head; only
+    pre-commit, unit-test and end-to-end-test (e2e-main2main) failed jobs are
+    accepted, and a gate-level or otherwise non-fixable report is skipped for
+    the previous PR heads recorded by the bot's ``/ci run`` comments.  A
+    settled verdict on the current head never falls back, and a pending one
+    still waits.
+    Only the newest attempt of each check name is
     considered — a superseded run is ``cancelled`` and its log is gone, so
     six stale entries must not drown the one real failure (PR 24841 run
     47834326521).  The artifact bundle is fetched BEFORE the infra verdict
@@ -107,6 +116,28 @@ COMMAND_JOBS = {"patrol", "authorize", "react", "run", "fix-retry"}
 IGNORED_CONCLUSIONS = {"success", "neutral", "skipped"}
 AGGREGATOR_MARKERS = ("ci-gate", "publish suite status")
 _RUN_URL_RE = re.compile(r"/actions/runs/(\d+)")
+# The ci-gate report comment the vllm-ascend CI publishes on every PR (edited
+# in place) plus the suite contexts it reports.  Used as fallback evidence when
+# the current PR head has no CI verdict yet (another command, e.g.
+# --resolve-review, pushed a new head after the last CI run): the latest
+# reported failure is still the failure to repair, applied to the current head.
+CI_GATE_REPORT_MARKER = "<!-- vllm-ascend-ci-gate-report -->"
+CI_SUITE_CONTEXTS = ("ci-basic", "ci-e2e", "ci-e2e-a5", "ci-e2e-main2main")
+# Only failures in these job families are fixable CI evidence for the ci-gate
+# fallback: pre-commit lint, unit tests (unit-test in PR CI / cpu-ut in the
+# fix verify), and the main2main dual-vLLM E2E jobs.  Gate-level failures
+# (approvals, labels, title, waiver) and other jobs (codeql, prepare,
+# select-tests, csrc cache, suite publisher) are skipped and an older head is
+# searched instead.
+_FIXABLE_CI_JOB_MARKERS = ("pre-commit", "unit-test", "cpu-ut", "end-to-end-test")
+_PREVIOUS_CI_HEAD_LIMIT = 5
+_CI_RUN_COMMIT_RE = re.compile(r"\*\*Commit\*\*:\s*`?([0-9a-fA-F]{7,40})`?")
+_CI_REPORT_STATE_RE = re.compile(r"ci-gate:\s*\*\*(?P<state>[a-z]+)\*\*")
+_CI_REPORT_COMMIT_RE = re.compile(r"commit `(?P<sha>[0-9a-fA-F]{7,40})`")
+_CI_REPORT_SUITE_RE = re.compile(
+    r"^\|\s*`(?P<context>[^`]+)`\s*\|\s*"
+    r"(?:\[(?P<state>[^\]]+)\]\((?P<url>[^)]*)\)|(?P<plain>[^|]+?))\s*\|$"
+)
 # A cancelled check-run is never actionable: it means the run was replaced
 # (or a sibling job failed and this one never ran).  Its log is empty, so
 # classifying it used to add pure noise to every round.
@@ -456,6 +487,263 @@ def _discover_pr_run_ids(repo: str, pr: int, head_sha: str) -> list[str]:
         if run_id not in run_ids:
             run_ids.append(run_id)
     return run_ids
+
+
+def _pr_comments(pr: int) -> list[dict]:
+    """Every conversation comment on the PR (paginated, oldest first)."""
+    pages = gh_json(
+        [f"repos/{GITHUB_REPO}/issues/{pr}/comments?per_page=100", "--paginate", "--slurp"]
+    )
+    if not isinstance(pages, list):
+        return []
+    if pages and all(isinstance(entry, dict) for entry in pages):
+        return list(pages)
+    return [
+        entry
+        for page in pages
+        if isinstance(page, list)
+        for entry in page
+        if isinstance(entry, dict)
+    ]
+
+
+def _latest_ci_gate_report(pr: int) -> dict | None:
+    """Parse the latest ci-gate report comment on the PR.
+
+    ``ci_gate_status.py`` keeps one report comment per PR edited in place,
+    marked with ``CI_GATE_REPORT_MARKER``.  Returns the verdict state, the
+    short commit sha it printed and the suite rows (state + run link).
+    """
+    body = ""
+    for entry in _pr_comments(pr):
+        text = entry.get("body", "") or ""
+        if CI_GATE_REPORT_MARKER in text:
+            body = text
+    if not body:
+        return None
+    state_match = _CI_REPORT_STATE_RE.search(body)
+    sha_match = _CI_REPORT_COMMIT_RE.search(body)
+    suites: dict[str, dict] = {}
+    for line in body.splitlines():
+        match = _CI_REPORT_SUITE_RE.match(line.strip())
+        if not match:
+            continue
+        context = match.group("context")
+        state = (match.group("state") or match.group("plain") or "").strip().lower()
+        url = match.group("url") or ""
+        suites[context] = {
+            "state": state,
+            "target_url": url,
+            "run_id": _parse_run_id(url),
+        }
+    return {
+        "state": state_match.group("state").lower() if state_match else "",
+        "sha": sha_match.group("sha") if sha_match else "",
+        "suites": suites,
+    }
+
+
+def _expand_commit_sha(short_sha: str) -> str:
+    """Resolve a report's short sha to the full commit sha (best effort)."""
+    if not short_sha:
+        return ""
+    if len(short_sha) >= 40:
+        return short_sha
+    try:
+        data = gh_json([f"repos/{GITHUB_REPO}/commits/{short_sha}"])
+    except (RuntimeError, OSError):
+        return ""
+    if isinstance(data, dict) and data.get("sha"):
+        full = str(data["sha"])
+        if full.lower().startswith(short_sha.lower()):
+            return full
+    return ""
+
+
+def _is_fixable_ci_failure_job(name: str) -> bool:
+    """Whether a failed CI job belongs to a family the fix chain repairs.
+
+    The ci-gate fallback only accepts pre-commit, unit-test (``unit-test`` in
+    PR CI / ``cpu-ut`` in the fix verify) and e2e-main2main (``end-to-end-test``
+    and ``end-to-end-test-upstream``) failures.  Gate-level problems and other
+    jobs (codeql, prepare, select-tests, csrc cache, the suite publisher) are
+    not auto-fixable evidence.
+    """
+    lowered = (name or "").lower()
+    if "publish suite status" in lowered or lowered.startswith(CHAIN_JOB_PREFIX.lower()):
+        return False
+    return any(marker in lowered for marker in _FIXABLE_CI_JOB_MARKERS)
+
+
+def _previous_ci_run_heads(pr: int, current_head: str) -> list[str]:
+    """Previous PR head SHAs from the bot's ``/ci run`` accepted comments."""
+    heads: list[str] = []
+    current = (current_head or "").lower()
+    for entry in reversed(_pr_comments(pr)):
+        body = entry.get("body", "") or ""
+        for match in _CI_RUN_COMMIT_RE.finditer(body):
+            sha = match.group(1)
+            low = sha.lower()
+            if low in heads:
+                continue
+            if current and (current.startswith(low) or low.startswith(current)):
+                continue
+            heads.append(sha)
+            if len(heads) >= _PREVIOUS_CI_HEAD_LIMIT:
+                return heads
+    return heads
+
+
+def _fixable_failed_jobs(run_ids: list[str]) -> list[dict]:
+    """Failed jobs of *run_ids*, filtered to the fixable CI job families."""
+    jobs: list[dict] = []
+    for run_id in run_ids:
+        jobs.extend(_failed_from_run(GITHUB_REPO, run_id))
+    jobs = _dedupe_jobs(jobs)
+    return [job for job in jobs if _is_fixable_ci_failure_job(str(job.get("name", "")))]
+
+
+def _ci_failure_evidence_from_report(pr: int) -> dict | None:
+    """Latest ci-gate failure report as evidence, if it carries fixable jobs."""
+    report = _latest_ci_gate_report(pr)
+    if not report or report.get("state") != "failure":
+        return None
+    failed_suites = [
+        (context, row)
+        for context, row in report.get("suites", {}).items()
+        if row.get("state") in ("failure", "error")
+    ]
+    if not failed_suites:
+        print(
+            "[main2main-pr] latest ci-gate failure names no failed CI suite "
+            "(gate-level failure); skipping it",
+            file=sys.stderr,
+        )
+        return None
+    run_ids: list[str] = []
+    for _, row in failed_suites:
+        run_id = row.get("run_id", "")
+        if run_id and run_id not in run_ids:
+            run_ids.append(run_id)
+    if not run_ids:
+        print(
+            "[main2main-pr] latest ci-gate failure has no failed-suite run link; "
+            "skipping it",
+            file=sys.stderr,
+        )
+        return None
+    evidence_head_sha = _expand_commit_sha(report.get("sha", ""))
+    if not evidence_head_sha:
+        for run_id in run_ids:
+            candidate = _artifact_head_sha(GITHUB_REPO, run_id)
+            if candidate:
+                evidence_head_sha = candidate
+                break
+    if not evidence_head_sha:
+        print(
+            "[main2main-pr] latest ci-gate failure report has no resolvable head sha; "
+            "cannot use it as evidence",
+            file=sys.stderr,
+        )
+        return None
+    failed_jobs = _fixable_failed_jobs(run_ids)
+    if not failed_jobs:
+        print(
+            f"[main2main-pr] latest ci-gate failure on {evidence_head_sha[:12]} has no "
+            "pre-commit/unit-test/e2e-main2main failed job; skipping it",
+            file=sys.stderr,
+        )
+        return None
+    print(
+        f"[main2main-pr] using the latest ci-gate failure from commit "
+        f"{evidence_head_sha[:12]}: {len(failed_jobs)} fixable failed job(s) from "
+        f"{', '.join(context for context, _ in failed_suites)}",
+        file=sys.stderr,
+    )
+    return {
+        "evidence_head_sha": evidence_head_sha,
+        "evidence_source": "ci_gate_report",
+        "failed_jobs": failed_jobs,
+        "run_ids": run_ids,
+        "failed_suites": [context for context, _ in failed_suites],
+        "suite_states": {
+            context: row.get("state", "")
+            for context, row in report.get("suites", {}).items()
+        },
+    }
+
+
+def _ci_failure_evidence_from_previous_heads(pr: int, current_head: str) -> dict | None:
+    """Walk previous PR heads for the newest usable CI failure."""
+    for sha in _previous_ci_run_heads(pr, current_head):
+        try:
+            statuses = _commit_statuses(GITHUB_REPO, sha)
+        except (RuntimeError, OSError) as exc:
+            print(
+                f"[main2main-pr] could not read CI statuses of previous head "
+                f"{sha[:12]}: {exc}",
+                file=sys.stderr,
+            )
+            continue
+        failed_suites = [
+            status
+            for status in statuses
+            if status.get("context") in CI_SUITE_CONTEXTS
+            and status.get("state") in ("failure", "error")
+        ]
+        if not failed_suites:
+            continue
+        run_ids: list[str] = []
+        for status in failed_suites:
+            run_id = _parse_run_id(status.get("target_url", ""))
+            if run_id and run_id not in run_ids:
+                run_ids.append(run_id)
+        if not run_ids:
+            continue
+        failed_jobs = _fixable_failed_jobs(run_ids)
+        if not failed_jobs:
+            print(
+                f"[main2main-pr] previous head {sha[:12]} has only non-fixable CI "
+                "failures; skipping it",
+                file=sys.stderr,
+            )
+            continue
+        print(
+            f"[main2main-pr] using the previous CI failure from commit {sha[:12]} "
+            f"(PR head is {(current_head or '')[:12]}): {len(failed_jobs)} fixable "
+            f"failed job(s) from "
+            f"{', '.join(str(status.get('context', '')) for status in failed_suites)}",
+            file=sys.stderr,
+        )
+        return {
+            "evidence_head_sha": sha,
+            "evidence_source": "previous_ci_run",
+            "failed_jobs": failed_jobs,
+            "run_ids": run_ids,
+            "failed_suites": [str(status.get("context", "")) for status in failed_suites],
+            "suite_states": {
+                str(status.get("context", "")): str(status.get("state", ""))
+                for status in statuses
+            },
+        }
+    return None
+
+
+def _latest_ci_failure_evidence(pr: int, current_head: str) -> dict | None:
+    """Use the PR's most recent usable CI failure when the head has no verdict.
+
+    After another command pushes a new head (``--resolve-review``/``--rebase``)
+    the head carries no ``ci-*`` status yet, but the failure the user wants
+    repaired is the most recent CI failure on the PR.  Prefers the latest
+    ci-gate failure report when it carries a fixable job (pre-commit /
+    unit-test / e2e-main2main); otherwise skips it and walks previous PR head
+    SHAs newest first.  Returns the failed jobs plus the head that produced
+    them, or None when no candidate has a fixable failure.
+    """
+    evidence = _ci_failure_evidence_from_report(pr)
+    if evidence is not None:
+        return evidence
+    return _ci_failure_evidence_from_previous_heads(pr, current_head)
 
 
 def _dedupe_jobs(jobs: list[dict]) -> list[dict]:
@@ -859,6 +1147,11 @@ def _write_scan_evidence(
         f"# main2main fix scan — PR {payload.get('pr')} round {payload.get('round')}",
         "",
         f"- head sha: `{payload.get('head_sha', '')}`",
+    ]
+    evidence_head_sha = payload.get("evidence_head_sha", "")
+    if evidence_head_sha and evidence_head_sha != payload.get("head_sha"):
+        lines.append(f"- evidence head sha: `{evidence_head_sha}`")
+    lines += [
         f"- has fixables: `{payload.get('has_fixables')}`",
         f"- failed checks examined: {len(records)}",
         "",
@@ -1007,16 +1300,112 @@ def scan_stage(pr: int, round_no: int, source_run_id: str, wait_minutes: int) ->
         return 1
 
     head_sha = pull["head"]["sha"]
+    head_short = head_sha[:12]
     superseded: list[dict] = []
     cancelled: list[dict] = []
     discovery: dict = {}
     bad_statuses: list[dict] = []
     gate_failure: dict | None = None
+    notes: list[str] = []
+    used_fallback = False
     if source_run_id:
         failed_jobs = _failed_from_run(GITHUB_REPO, source_run_id)
     else:
-        ci_state = _await_ci(GITHUB_REPO, head_sha, wait_minutes)
+        # Probe once first: a settled verdict on the current head wins.  If the
+        # head carries no CI suite status at all (another command pushed a new
+        # head and nobody re-armed CI yet), fall back to the PR's latest
+        # ci-gate failure instead of idling for the full wait window.
+        ci_state = _await_ci(GITHUB_REPO, head_sha, 0)
         if ci_state is None:
+            statuses_now = _commit_statuses(GITHUB_REPO, head_sha)
+            has_suite_ci = any(
+                status.get("context") in CI_SUITE_CONTEXTS for status in statuses_now
+            )
+            fallback = None if has_suite_ci else _latest_ci_failure_evidence(pr, head_sha)
+            if fallback is not None:
+                used_fallback = True
+                evidence_head_sha = fallback["evidence_head_sha"]
+                failed_jobs = fallback["failed_jobs"]
+                suites = ", ".join(fallback.get("failed_suites") or [])
+                discovery = {
+                    "evidence_head_sha": evidence_head_sha,
+                    "evidence_source": fallback.get("evidence_source", "ci_gate_report"),
+                    "evidence_run_ids": fallback.get("run_ids", []),
+                    "evidence_suites": fallback.get("failed_suites", []),
+                }
+                if evidence_head_sha[:12].lower() == head_short.lower():
+                    note = (
+                        f"CI suite statuses on the current head `{head_short}` are not "
+                        f"published yet; repairing its latest ci-gate failure report ({suites})."
+                    )
+                    comment(
+                        pr,
+                        f"[Bot]: main2main fix: CI suite statuses on the current PR head "
+                        f"`{head_short}` are not published yet; using its latest ci-gate "
+                        f"failure report ({suites}) as evidence.",
+                    )
+                else:
+                    note = (
+                        f"The current head `{head_short}` has no CI verdict yet; the "
+                        f"evidence is the most recent usable CI failure from previous head "
+                        f"`{evidence_head_sha[:12]}` ({suites}), applied to the current head."
+                    )
+                    comment(
+                        pr,
+                        f"[Bot]: main2main fix: the current PR head `{head_short}` has no CI "
+                        f"verdict yet; using the most recent usable CI failure from previous "
+                        f"head `{evidence_head_sha[:12]}` ({suites}) as evidence. The fix "
+                        f"will be applied and verified on the current head.",
+                    )
+                notes.append(note)
+            else:
+                ci_state = _await_ci(GITHUB_REPO, head_sha, wait_minutes)
+        if ci_state is not None:
+            checks, statuses = ci_state
+            failed_jobs, superseded, cancelled = _split_failures(checks)
+            status_run_ids = _status_run_ids(statuses)
+            if not status_run_ids:
+                status_run_ids = _discover_pr_run_ids(GITHUB_REPO, pr, head_sha)
+                if status_run_ids:
+                    print(
+                        f"[main2main-pr] no commit status linked a run; discovered run(s) "
+                        f"{', '.join(status_run_ids)} from the Actions runs API",
+                        file=sys.stderr,
+                    )
+            status_jobs: list[dict] = []
+            for run_id in status_run_ids:
+                status_jobs.extend(_failed_from_run(GITHUB_REPO, run_id))
+            failed_jobs = _dedupe_jobs(failed_jobs + status_jobs)
+            bad_statuses = [
+                status
+                for status in statuses
+                if status.get("state") in ("failure", "error", "pending")
+            ]
+            gate_failure = _gate_failure(checks)
+            discovery = {
+                "suite_statuses": [
+                    {
+                        "context": status.get("context", ""),
+                        "state": status.get("state", ""),
+                        "target_url": status.get("target_url", ""),
+                    }
+                    for status in statuses
+                ],
+                "status_runs": status_run_ids,
+            }
+            if superseded:
+                print(
+                    f"[main2main-pr] {len(superseded)} superseded check(s) ignored "
+                    "(an older attempt of the same check)",
+                    file=sys.stderr,
+                )
+            if cancelled:
+                print(
+                    f"[main2main-pr] {len(cancelled)} check(s) with no completed attempt: "
+                    + ", ".join(str(check.get("name", "")) for check in cancelled),
+                    file=sys.stderr,
+                )
+        elif not used_fallback:
             comment(
                 pr,
                 "[Bot]: main2main fix: CI on the PR head has not finished yet (or has not "
@@ -1025,50 +1414,6 @@ def scan_stage(pr: int, round_no: int, source_run_id: str, wait_minutes: int) ->
             )
             print(json.dumps({"ok": True, "has_fixables": False, "head_sha": head_sha}))
             return 0
-        checks, statuses = ci_state
-        failed_jobs, superseded, cancelled = _split_failures(checks)
-        status_run_ids = _status_run_ids(statuses)
-        if not status_run_ids:
-            status_run_ids = _discover_pr_run_ids(GITHUB_REPO, pr, head_sha)
-            if status_run_ids:
-                print(
-                    f"[main2main-pr] no commit status linked a run; discovered run(s) "
-                    f"{', '.join(status_run_ids)} from the Actions runs API",
-                    file=sys.stderr,
-                )
-        status_jobs: list[dict] = []
-        for run_id in status_run_ids:
-            status_jobs.extend(_failed_from_run(GITHUB_REPO, run_id))
-        failed_jobs = _dedupe_jobs(failed_jobs + status_jobs)
-        bad_statuses = [
-            status
-            for status in statuses
-            if status.get("state") in ("failure", "error", "pending")
-        ]
-        gate_failure = _gate_failure(checks)
-        discovery = {
-            "suite_statuses": [
-                {
-                    "context": status.get("context", ""),
-                    "state": status.get("state", ""),
-                    "target_url": status.get("target_url", ""),
-                }
-                for status in statuses
-            ],
-            "status_runs": status_run_ids,
-        }
-        if superseded:
-            print(
-                f"[main2main-pr] {len(superseded)} superseded check(s) ignored "
-                "(an older attempt of the same check)",
-                file=sys.stderr,
-            )
-        if cancelled:
-            print(
-                f"[main2main-pr] {len(cancelled)} check(s) with no completed attempt: "
-                + ", ".join(str(check.get("name", "")) for check in cancelled),
-                file=sys.stderr,
-            )
 
     evidence = EVIDENCE_DIR
     logs_dir = evidence / "logs"
@@ -1097,7 +1442,7 @@ def scan_stage(pr: int, round_no: int, source_run_id: str, wait_minutes: int) ->
     # and re-classifying from them is what turns a silent "environmental" into
     # an actionable failure (PR 24841).
     artifacts_root = evidence / "artifacts"
-    notes: list[str] = _collect_artifacts({r["run_id"] for r in records if r["run_id"]}, artifacts_root)
+    notes.extend(_collect_artifacts({r["run_id"] for r in records if r["run_id"]}, artifacts_root))
     for record in records:
         _upgrade_from_artifacts(record, artifacts_root, classify_log)
 

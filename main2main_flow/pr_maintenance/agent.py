@@ -335,6 +335,20 @@ def build_fix_prompt(
             f"- Before writing the summary, run `git -C {workspace} status --porcelain`;",
             "  if none of your edits are listed, you edited the wrong tree — fix that first.",
         ]
+    evidence_head = str(evidence.get("evidence_head_sha") or "")
+    current_head = str(evidence.get("head_sha") or "")
+    if (
+        evidence_head
+        and current_head
+        and evidence_head[:12].lower() != current_head[:12].lower()
+    ):
+        lines += [
+            f"- The failure evidence was collected on previous head `{evidence_head[:12]}`;",
+            f"  the workspace is the current head `{current_head[:12]}` (it may already contain",
+            "  partial fixes, for example from a review-resolution round). Re-check each",
+            "  failing check against the current tree before editing: do not revert or",
+            "  duplicate existing fixes.",
+        ]
     blind = [str(name) for name in evidence.get("needs_target_extraction") or []]
     if blind:
         lines += [

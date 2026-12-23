@@ -461,6 +461,23 @@ def test_build_fix_prompt_carries_the_digest_and_round():
     assert "F401 unused import" in gated
 
 
+def test_build_fix_prompt_warns_about_previous_head_evidence():
+    prompt = agent.build_fix_prompt(
+        {
+            "digest": "d",
+            "head_sha": "b" * 40,
+            "evidence_head_sha": "a" * 40,
+        },
+        1,
+    )
+    assert "previous head `aaaaaaaaaaaa`" in prompt
+    assert "current head `bbbbbbbbbbbb`" in prompt
+    assert "do not revert or" in prompt
+
+    plain = agent.build_fix_prompt({"digest": "d", "head_sha": "b" * 40}, 1)
+    assert "previous head" not in plain
+
+
 def test_build_fix_prompt_demands_per_check_lane_coverage():
     # PR 25714: round 1 fixed only the main-lane failure, so the prompt now
     # makes per-check coverage and the lane-scoped `vllm_version_is` shape
@@ -485,6 +502,186 @@ def test_build_fix_prompt_names_the_uncovered_checks():
     assert "no-op for these failures" in prompt
 
 
+CI_GATE_REPORT = """<!-- vllm-ascend-ci-gate-report -->
+***
+> [!CAUTION]
+> **🤖 vLLM Ascend Bot** · ci-gate: **failure** - 2 problems listed below
+>
+> commit `9f564a101880` · evaluated 2026-12-23 15:12 UTC+8
+>
+| Suite | Status |
+| --- | --- |
+| `ci-basic` | [success](https://github.com/vllm-project/vllm-ascend/actions/runs/51256525443) |
+| `ci-e2e-main2main` | [failure](https://github.com/vllm-project/vllm-ascend/actions/runs/51257605951) |
+>
+**Problems:**
+"""
+
+
+def test_parse_ci_gate_report_extracts_commit_and_suites(monkeypatch):
+    pages = [[{"body": "unrelated comment"}, {"body": CI_GATE_REPORT}]]
+    monkeypatch.setattr(fix, "gh_json", lambda args, payload=None: pages)
+
+    report = fix._latest_ci_gate_report(7)
+
+    assert report["state"] == "failure"
+    assert report["sha"] == "9f564a101880"
+    assert report["suites"]["ci-basic"]["state"] == "success"
+    assert report["suites"]["ci-basic"]["run_id"] == "51256525443"
+    assert report["suites"]["ci-e2e-main2main"]["state"] == "failure"
+    assert report["suites"]["ci-e2e-main2main"]["run_id"] == "51257605951"
+
+
+def test_latest_ci_failure_evidence_uses_the_failed_suite_run(monkeypatch):
+    monkeypatch.setattr(
+        fix,
+        "_latest_ci_gate_report",
+        lambda pr: {
+            "state": "failure",
+            "sha": "9f564a101880",
+            "suites": {
+                "ci-basic": {
+                    "state": "success",
+                    "target_url": "https://x/actions/runs/1",
+                    "run_id": "1",
+                },
+                "ci-e2e-main2main": {
+                    "state": "failure",
+                    "target_url": "https://x/actions/runs/2",
+                    "run_id": "2",
+                },
+            },
+        },
+    )
+    monkeypatch.setattr(fix, "_expand_commit_sha", lambda sha: "9f564a101880" + "0" * 28)
+    monkeypatch.setattr(
+        fix,
+        "_failed_from_run",
+        lambda repo, run_id: [
+            {
+                "name": "end-to-end-test (vllm@main) / a2-1",
+                "run_id": run_id,
+                "job_id": "77",
+                "conclusion": "failure",
+            }
+        ],
+    )
+
+    evidence = fix._latest_ci_failure_evidence(7, "current-head")
+
+    assert evidence["evidence_head_sha"] == "9f564a101880" + "0" * 28
+    assert evidence["run_ids"] == ["2"]
+    assert evidence["failed_suites"] == ["ci-e2e-main2main"]
+    assert evidence["failed_jobs"][0]["job_id"] == "77"
+    assert evidence["evidence_source"] == "ci_gate_report"
+
+
+def test_latest_ci_failure_evidence_ignores_non_failure_reports(monkeypatch):
+    monkeypatch.setattr(
+        fix,
+        "_latest_ci_gate_report",
+        lambda pr: {
+            "state": "success",
+            "sha": "aaa",
+            "suites": {"ci-basic": {"state": "success", "target_url": "", "run_id": ""}},
+        },
+    )
+    assert fix._ci_failure_evidence_from_report(7) is None
+
+
+def test_fixable_ci_job_whitelist():
+    assert fix._is_fixable_ci_failure_job("pre-commit")
+    assert fix._is_fixable_ci_failure_job("unit-test (vllm@1d225020)")
+    assert fix._is_fixable_ci_failure_job("cpu-ut (vllm@v0.35.0) / a3-2 card-(part 1-5)")
+    assert fix._is_fixable_ci_failure_job("end-to-end-test (vllm@main) / a2-1 card-(part 1-7)")
+    assert fix._is_fixable_ci_failure_job("end-to-end-test-upstream (vllm@v0.35.0) / a3-2")
+    assert not fix._is_fixable_ci_failure_job("codeql (python)")
+    assert not fix._is_fixable_ci_failure_job("prepare")
+    assert not fix._is_fixable_ci_failure_job("prepare-csrc-cache / Prepare csrc cache checks")
+    assert not fix._is_fixable_ci_failure_job("select-tests")
+    assert not fix._is_fixable_ci_failure_job("publish suite status")
+    assert not fix._is_fixable_ci_failure_job("main2main fix: verify (vllm@v0.35.0)")
+
+
+def test_ci_failure_evidence_from_report_skips_non_fixable_jobs(monkeypatch, capsys):
+    monkeypatch.setattr(
+        fix,
+        "_latest_ci_gate_report",
+        lambda pr: {
+            "state": "failure",
+            "sha": "9f564a101880",
+            "suites": {
+                "ci-basic": {
+                    "state": "failure",
+                    "target_url": "https://x/actions/runs/2",
+                    "run_id": "2",
+                },
+            },
+        },
+    )
+    monkeypatch.setattr(fix, "_expand_commit_sha", lambda sha: "9f564a101880" + "0" * 28)
+    monkeypatch.setattr(
+        fix,
+        "_failed_from_run",
+        lambda repo, run_id: [
+            {"name": "codeql (python)", "run_id": run_id, "job_id": "5", "conclusion": "failure"}
+        ],
+    )
+
+    assert fix._ci_failure_evidence_from_report(7) is None
+    assert "no pre-commit/unit-test/e2e-main2main failed job" in capsys.readouterr().err
+
+
+def test_latest_ci_failure_evidence_walks_previous_heads_when_report_skipped(monkeypatch):
+    monkeypatch.setattr(fix, "_ci_failure_evidence_from_report", lambda pr: None)
+    monkeypatch.setattr(fix, "_previous_ci_run_heads", lambda pr, current: ["old1", "old2"])
+    jobs = {
+        "55": [{"name": "codeql (python)", "run_id": "55", "job_id": "1", "conclusion": "failure"}],
+        "66": [
+            {
+                "name": "unit-test (vllm@main)",
+                "run_id": "66",
+                "job_id": "2",
+                "conclusion": "failure",
+            }
+        ],
+    }
+    monkeypatch.setattr(
+        fix,
+        "_commit_statuses",
+        lambda repo, sha: [
+            {
+                "context": "ci-basic" if sha == "old1" else "ci-e2e-main2main",
+                "state": "failure",
+                "target_url": f"https://x/actions/runs/{55 if sha == 'old1' else 66}",
+            }
+        ],
+    )
+    monkeypatch.setattr(fix, "_failed_from_run", lambda repo, run_id: jobs[run_id])
+
+    evidence = fix._latest_ci_failure_evidence(7, "current-head")
+
+    assert evidence["evidence_head_sha"] == "old2"
+    assert evidence["evidence_source"] == "previous_ci_run"
+    assert evidence["run_ids"] == ["66"]
+    assert evidence["failed_suites"] == ["ci-e2e-main2main"]
+    assert evidence["failed_jobs"][0]["job_id"] == "2"
+
+
+def test_previous_ci_run_heads_reads_accepted_comments(monkeypatch):
+    a, b, c = "a" * 40, "b" * 40, "c" * 40
+    comments = [
+        {"body": "old command"},
+        {"body": f"`/ci run` accepted\n- **Commit**: `{a}`\n- **Scopes**: x"},
+        {"body": f"`/ci run` accepted\n- **Commit**: `{b}`\n- **Scopes**: x"},
+        {"body": f"`/ci run` accepted\n- **Commit**: `{b}`\n- **Scopes**: x"},
+        {"body": f"`/ci run` accepted\n- **Commit**: `{c}`"},
+    ]
+    monkeypatch.setattr(fix, "_pr_comments", lambda pr: comments)
+
+    assert fix._previous_ci_run_heads(7, c) == [b, a]
+
+
 # --- Scan stage ---
 
 
@@ -503,6 +700,76 @@ def test_scan_rejects_a_round_outside_the_budget(monkeypatch):
 
     assert fix.scan_stage(7, 3, "", 10) == 1
     assert comments and "retry budget" in comments[0]
+
+
+def test_scan_falls_back_to_latest_ci_failure_when_head_has_no_ci(monkeypatch, tmp_path, capsys):
+    # PR 27819: --resolve-review pushed a new head, no CI verdict exists on it
+    # yet; --fix must repair the latest ci-gate failure from the previous head
+    # instead of waiting for a CI run that was never armed.
+    monkeypatch.setattr(fix, "EVIDENCE_DIR", tmp_path)
+    comments = []
+    monkeypatch.setattr(fix, "gh_json", lambda args, payload=None: pull())
+    monkeypatch.setattr(fix, "comment", lambda pr, body: comments.append(body))
+    monkeypatch.setattr(fix, "_await_ci", lambda repo, sha, minutes: None)
+    monkeypatch.setattr(fix, "_commit_statuses", lambda repo, sha: [])
+    old_sha = "9f564a101880" + "0" * 28
+    monkeypatch.setattr(
+        fix,
+        "_latest_ci_failure_evidence",
+        lambda pr, current: {
+            "evidence_head_sha": old_sha,
+            "failed_jobs": [
+                {
+                    "name": "end-to-end-test (vllm@main) / a2-1",
+                    "run_id": "51257605951",
+                    "job_id": "77",
+                    "conclusion": "failure",
+                }
+            ],
+            "run_ids": ["51257605951"],
+            "failed_suites": ["ci-e2e-main2main"],
+            "evidence_source": "ci_gate_report",
+        },
+    )
+    monkeypatch.setattr(fix, "_list_artifacts", lambda repo, run_id: [])
+    monkeypatch.setattr(monitor, "classify_log", lambda text: "content")
+    monkeypatch.setattr(fix, "_download_job_log", lambda repo, job_id, dest: (E2E_LOG, ""))
+
+    assert fix.scan_stage(7, 1, "", 10) == 0
+
+    assert any("most recent usable CI failure from previous head" in body for body in comments)
+    assert any("failing check(s) to repair" in body for body in comments)
+    out = json.loads(capsys.readouterr().out)
+    assert out == {"ok": True, "has_fixables": True, "head_sha": "abc"}
+    scan = json.loads((tmp_path / "scan.json").read_text(encoding="utf-8"))
+    assert scan["head_sha"] == "abc"
+    assert scan["evidence_head_sha"] == old_sha
+    assert scan["evidence_source"] == "ci_gate_report"
+    assert scan["evidence_run_ids"] == ["51257605951"]
+    assert scan["has_fixables"] is True
+    assert old_sha in (tmp_path / "summary.md").read_text(encoding="utf-8")
+
+
+def test_scan_does_not_fall_back_when_current_head_ci_is_pending(monkeypatch):
+    comments = []
+    monkeypatch.setattr(fix, "gh_json", lambda args, payload=None: pull())
+    monkeypatch.setattr(fix, "comment", lambda pr, body: comments.append(body))
+    monkeypatch.setattr(fix, "_await_ci", lambda repo, sha, minutes: None)
+    monkeypatch.setattr(
+        fix,
+        "_commit_statuses",
+        lambda repo, sha: [{"context": "ci-basic", "state": "pending", "target_url": "https://x"}],
+    )
+    called = []
+    monkeypatch.setattr(
+        fix,
+        "_latest_ci_failure_evidence",
+        lambda pr, current: called.append(current) or {},
+    )
+
+    assert fix.scan_stage(7, 1, "", 10) == 0
+    assert called == []
+    assert comments and "has not finished" in comments[0]
 
 
 def test_scan_waits_and_reports_when_ci_is_still_running(monkeypatch, capsys):
