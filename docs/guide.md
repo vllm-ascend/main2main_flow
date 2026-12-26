@@ -396,6 +396,8 @@ release-lane 失败的价值：vllm-ascend PR CI 的 mypy/cpu-ut 只跑 main pin
 
 **失败分诊**先在同一份代码上重跑一次普通失败套件。若回溯中的文件都在本次改动之外，记录为 `inherited` 并写入 `quality_gate/gate_e2e_inherited.json`。其余失败进入 adapter 修复，默认最多 3 轮（`MAIN2MAIN_EXTENDED_FIX_ROUNDS`），总预算默认 360 分钟（`MAIN2MAIN_EXTENDED_MAX_MIN`）。失败集合不变时提前止损。修复改变代码后，先复查静态检查，再复验失败套件和各步骤暂时保留的套件。
 
+**导入错误的分诊例外**：pytest exit 4 的套件默认不进修复轮，但日志里出现 `No module named 'vllm…'` 或 `cannot import name … from 'vllm…'` 时例外——上游挪动/改名模块时，坏掉的 import 写在我们自己的文件里（例如 `vllm_ascend/patch/platform/patch_example_connector.py`），adapter 本来就能改。这类套件记 `import_blocked`：进 adapter 修复轮、不参与 `inherited` 判定、修好后正常复验；仍红按普通失败阻塞，且**永不被容忍**（`tolerated` 不收导入阻塞）。只有非 vllm 的三方模块缺失（`torchcodec`、`numpy`…）仍按 exit 4 处理。run 51818474811：上游 `a29e776c` 把 `ec_connector/example_connector.py` 挪到 `ec_connector/example/connector.py`，28 套 e2e 全部 collection error，旧规则判 `inherited` 并永久移出修复轮 → 整个 run 不发 PR，只能等人手补。
+
 **最终判定**使用同一个上限 N，合并计算复验后仍失败的套件和新增失败套件。普通失败数在 1 到 N 之间时，门禁记录 `tolerated`，在 `quality_gate/gate_e2e_result.json` 和 PR 描述中列出失败项。超限、导入错误、待复验结果缺失或修复后未完成复验都阻止创建 PR。`inherited` 只表示失败归因，本身不豁免失败。release smoke 独立判定。`MAIN2MAIN_EXTENDED_E2E=0` 启用旧版回归流程，最终回归仍要求通过。
 
 ### Step 4 — `generate_final_post`

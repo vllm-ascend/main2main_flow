@@ -380,6 +380,12 @@ def _resolve_test_cases() -> list[str] | None:
 _SMOKE_TRACEBACK_FILE_RE = re.compile(r'File "([^"]+\.py)"')
 _SMOKE_BARE_FILE_RE = re.compile(
     r"\b((?:vllm_ascend|tests|examples)/[\w./-]+\.py):\d+")
+# A collection error whose traceback says vLLM no longer ships a module (or a
+# symbol) the ascend tree imports is adaptation work, not an upstream-inherited
+# red: the import lives in our own file and the adapter can move it.
+_MISSING_VLLM_IMPORT_RE = re.compile(
+    r"No module named ['\"](vllm(?:[.\w]+)?)['\"]"
+    r"|cannot import name ['\"][\w.]+['\"]\s+from\s+['\"](vllm(?:[.\w]+)?)['\"]")
 
 
 def _resolve_release_smoke_cases() -> list[str]:
@@ -3212,6 +3218,22 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
                     new_collection = [
                         t for t in failing
                         if suites[t].get("run_suite_exit_code") == 4]
+                    # A collection error caused by a moved/renamed vLLM
+                    # module is adaptation work (the import lives in our own
+                    # tree), so it must NOT be parked in collection_errors —
+                    # that set is excluded from fix rounds.  Classify it as an
+                    # ordinary own-diff failure instead.  Run 51818474811:
+                    # upstream moved
+                    # vllm.distributed.ec_transfer.ec_connector.example_connector,
+                    # every e2e conftest import died, and the run shipped no PR
+                    # at all on every attempt.
+                    import_blocked = self._collection_import_blockers(
+                        {t: suites[t] for t in new_collection})
+                    result_out["import_blocked"] = sorted(
+                        set(result_out.get("import_blocked") or [])
+                        | set(import_blocked))
+                    new_collection = [t for t in new_collection
+                                      if t not in set(import_blocked)]
                     collection_errors = sorted(
                         set(result_out["collection_errors"])
                         | set(new_collection))
@@ -3221,6 +3243,10 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
                         ts_print(f"[gate_e2e] {t}: collection error "
                                  f"(pytest exit 4) — excluded from fix "
                                  f"rounds (adapter cannot fix imports)")
+                    for t in import_blocked:
+                        ts_print(f"[gate_e2e] {t}: collection error from a "
+                                 f"moved/renamed vLLM import — entering fix "
+                                 f"rounds (the import path is ours)")
                     result_out["rounds"].append({
                         "round": round_no,
                         "cases": list(pending),
@@ -3235,6 +3261,7 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
                     if (result.get("ci_result") in ("harness_error", "summary_error")
                             or (result.get("ci_result") == "failed" and not failing)
                             or any(not _ordinary_e2e_failure(suites[t])
+                                   and t not in set(import_blocked)
                                    for t in real_failing)):
                         status = "error"
                         ts_print("[gate_e2e] invalid test run or incomplete "
@@ -3264,8 +3291,9 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
                         triage_suites[t] = suites[t]
                     failure_files = self._smoke_failure_files(
                         {"result": {"suite_results": triage_suites}})
-                    if failure_files and not (set(failure_files)
-                                              & diff_files):
+                    if (failure_files and not (set(failure_files)
+                                               & diff_files)
+                            and not import_blocked):
                         status = "inherited"
                         result_out["inherited_files"] = failure_files
                         ts_print(f"[gate_e2e] failures are UPSTREAM-INHERITED "
@@ -3398,9 +3426,17 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
                 "budgets": {"fix_rounds": fix_rounds_left,
                             "max_min": max_min},
             }
+            # A red import-blocked suite must never be tolerated: the PR would
+            # ship a tree whose own e2e cannot even import.  Only the ones
+            # still red this round count, so a fix that cleared them keeps the
+            # ordinary tolerance budget intact.
+            residual_import_blocked = (
+                set(result_out["final"]["failing"])
+                & set(result_out.get("import_blocked") or []))
             status = _apply_gate_e2e_tolerance(
                 status, result_out["final"]["failing"],
-                set(result_out["collection_errors"]), result_out)
+                set(result_out["collection_errors"]) | residual_import_blocked,
+                result_out)
             result_out["status"] = status
             result_out["fixes_applied"] = bool(result_out["fix_actions"])
             result_out["statics_verified_sha"] = statics_verified_sha
@@ -3844,6 +3880,36 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
             for m in _SMOKE_BARE_FILE_RE.finditer(text):
                 files.add(m.group(1))
         return sorted(files)
+
+    def _collection_import_blockers(
+            self, collection_suites: dict[str, dict]) -> list[str]:
+        """Collection-error suites broken by a moved/renamed vLLM import.
+
+        Run 51818474811: upstream a29e776c moved
+        ``vllm.distributed.ec_transfer.ec_connector.example_connector`` to
+        ``ec_connector/example/connector.py``, every e2e conftest import
+        failed, and the triage saw only pre-existing ascend files (outside
+        the adaptation diff) — so all 28 suites were recorded as
+        upstream-inherited and no PR shipped.  The fix is an import path in an
+        ascend file, which the adapter round can make, so these suites must
+        reach it instead of dead-locking the gate forever.
+
+        Only a missing/renamed ``vllm.*`` import counts: a missing
+        third-party module (numpy, torchcodec, ...) is an environment fault,
+        not adaptation work.
+        """
+        blockers: list[str] = []
+        for test, result in collection_suites.items():
+            if not isinstance(result, dict):
+                continue
+            try:
+                text = Path(result.get("log_path", "")).read_text(
+                    encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            if _MISSING_VLLM_IMPORT_RE.search(text):
+                blockers.append(test)
+        return sorted(blockers)
 
     def _classify_smoke_failure(self, smoke: dict) -> tuple[str, list[str]]:
         """Split a smoke failure into own-diff vs upstream-inherited.

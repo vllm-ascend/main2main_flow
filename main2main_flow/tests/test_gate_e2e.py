@@ -622,6 +622,116 @@ def test_collection_error_plus_real_failure_fixes_real_only(
     assert data["collection_errors"] == [CASE_A]
 
 
+def test_collection_error_from_moved_vllm_module_enters_fix_round(
+        monkeypatch, tmp_path):
+    # Run 51818474811 shape: upstream renamed
+    # ec_connector.example_connector -> ec_connector/example/connector, every
+    # e2e conftest import failed, and every failing file predates the
+    # adaptation diff.  That is adaptation work (an import path in our own
+    # tree), so the adapter must get a round instead of the run shipping no
+    # PR at all.
+    f = _gate_e2e_flow(monkeypatch, tmp_path)  # empty diff -> would be inherited
+    log = tmp_path / "case_a.log"
+    log.write_text(
+        "ImportError while loading conftest 'tests/e2e/conftest.py'.\n"
+        "E   ModuleNotFoundError: No module named "
+        "'vllm.distributed.ec_transfer.ec_connector.example_connector'\n",
+        encoding="utf-8")
+    broken = {"ci_result": "failed", "run_suite_exit_code": 4,
+              "log_path": str(log), "summary_path": ""}
+    passed = {"ci_result": "passed", "run_suite_exit_code": 0,
+              "log_path": "", "summary_path": ""}
+    calls = _script_run_tests(monkeypatch, f, [
+        _rt_result({CASE_A: broken}),   # round 1
+        _rt_result({CASE_A: broken}),   # same-tree flake re-run (still exit 4)
+        _rt_result({CASE_A: passed})])  # after the fix round
+    payloads = _capture_adapter(monkeypatch, f)
+    _triage(monkeypatch, f,
+            ["vllm_ascend/patch/platform/patch_example_connector.py"])
+    monkeypatch.setattr(flow_mod, "build_test_errors_detail",
+                        lambda *a, **k: Path("/tmp/detail.txt"))
+    monkeypatch.setenv("MAIN2MAIN_EXTENDED_FIX_ROUNDS", "2")
+    out = f._run_gate_e2e(tmp_path / "quality_gate")
+    assert out["status"] == "passed"
+    assert out["import_blocked"] == [CASE_A]
+    assert len(payloads) == 1
+    assert calls[2]["test_cases"] == [CASE_A]
+    assert not (tmp_path / "quality_gate" / GATE_E2E_INHERITED_FILE).exists()
+
+
+def test_collection_error_from_renamed_vllm_symbol_enters_fix_round(
+        monkeypatch, tmp_path):
+    # The module still exists but the symbol moved: same adaptation shape,
+    # same deadlock if it were recorded as inherited.
+    f = _gate_e2e_flow(monkeypatch, tmp_path)
+    log = tmp_path / "case_a.log"
+    log.write_text(
+        "E   ImportError: cannot import name 'ECExampleConnectorMetadata'\n"
+        "from 'vllm.distributed.ec_transfer.ec_connector.example.connector'\n",
+        encoding="utf-8")
+    broken = {"ci_result": "failed", "run_suite_exit_code": 4,
+              "log_path": str(log), "summary_path": ""}
+    passed = {"ci_result": "passed", "run_suite_exit_code": 0,
+              "log_path": "", "summary_path": ""}
+    calls = _script_run_tests(monkeypatch, f, [
+        _rt_result({CASE_A: broken}),
+        _rt_result({CASE_A: broken}),
+        _rt_result({CASE_A: passed})])
+    payloads = _capture_adapter(monkeypatch, f)
+    _triage(monkeypatch, f, ["vllm_ascend/patch/platform/__init__.py"])
+    monkeypatch.setattr(flow_mod, "build_test_errors_detail",
+                        lambda *a, **k: Path("/tmp/detail.txt"))
+    monkeypatch.setenv("MAIN2MAIN_EXTENDED_FIX_ROUNDS", "2")
+    out = f._run_gate_e2e(tmp_path / "quality_gate")
+    assert out["status"] == "passed"
+    assert len(payloads) == 1
+    assert calls[2]["test_cases"] == [CASE_A]
+
+
+def test_collection_error_missing_third_party_module_stays_inherited(
+        monkeypatch, tmp_path):
+    # A missing non-vLLM module (torchcodec, numpy, ...) is an environment
+    # fault, not adaptation work: still recorded as upstream-inherited.
+    f = _gate_e2e_flow(monkeypatch, tmp_path)
+    log = tmp_path / "case_a.log"
+    log.write_text("E   ModuleNotFoundError: No module named 'torchcodec'\n",
+                   encoding="utf-8")
+    broken = {"ci_result": "failed", "run_suite_exit_code": 4,
+              "log_path": str(log), "summary_path": ""}
+    calls = _script_run_tests(monkeypatch, f, [_rt_result({CASE_A: broken})])
+    payloads = _capture_adapter(monkeypatch, f)
+    _triage(monkeypatch, f, ["vllm_ascend/worker/block_table.py"])
+    out = f._run_gate_e2e(tmp_path / "quality_gate")
+    assert out["status"] == "inherited"
+    assert payloads == []
+    assert len(calls) == 1
+
+
+def test_import_blocked_suite_is_never_tolerated(monkeypatch, tmp_path):
+    # Even when the tolerance budget would accept one residual red suite, a
+    # red import-blocked suite must keep the gate closed: the PR would ship
+    # a tree whose own e2e cannot import.
+    f = _gate_e2e_flow(monkeypatch, tmp_path)
+    log = tmp_path / "case_a.log"
+    log.write_text(
+        "E   ModuleNotFoundError: No module named 'vllm.distributed.x'\n",
+        encoding="utf-8")
+    broken = {"ci_result": "failed", "run_suite_exit_code": 4,
+              "log_path": str(log), "summary_path": ""}
+    _script_run_tests(monkeypatch, f, [_rt_result({CASE_A: broken})])
+    payloads = _capture_adapter(monkeypatch, f)
+    _triage(monkeypatch, f, ["vllm_ascend/patch/platform/x.py"])
+    monkeypatch.setattr(flow_mod, "build_test_errors_detail",
+                        lambda *a, **k: Path("/tmp/detail.txt"))
+    monkeypatch.setenv("MAIN2MAIN_EXTENDED_FIX_ROUNDS", "1")
+    monkeypatch.setenv("MAIN2MAIN_GATE_E2E_TOLERATE_FAILURES", "1")
+    out = f._run_gate_e2e(tmp_path / "quality_gate")
+    assert out["status"] != "tolerated"
+    assert not out.get("tolerated")
+    assert out["import_blocked"] == [CASE_A]
+    assert payloads  # the adapter did get the round
+
+
 def test_static_failure_after_fix_blocks_but_keeps_fixes(
         monkeypatch, tmp_path):
     # The tree sha changes after the adapter fix -> statics re-run and
