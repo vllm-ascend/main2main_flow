@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -265,6 +266,30 @@ def test_render_noop_step_skips_e2e_and_says_so(ws):
         "this run)) | — | — |" in text
     assert "- files: — (the adapter found no vllm-ascend change to make" in text
     assert "(no adapter summary recorded)" not in text
+
+
+@pytest.mark.parametrize("from_disk", [True, False])
+def test_render_tolerated_step_preserves_failures_and_final_verdict(ws, from_disk):
+    _plan(ws, [_step(1, "aaaaaaaa", "bbbbbbbb"),
+               _step(2, "bbbbbbbb", "cccccccc")])
+    suite = "tests/e2e/pull_request/four_card/test_engine.py::test_decode[1024]"
+    for n in range(3):
+        _round(ws, "step-1", n, False, {suite: _suite("failed", exit_code=1)})
+    _round(ws, "step-2", 0, True, {suite: _suite("passed")})
+    tolerated = {"step-1": [suite]}
+    state = SimpleNamespace(current_step=2, step_e2e_tolerated=tolerated)
+    if from_disk:
+        (ws / "final_status.json").write_text(json.dumps({
+            "status": "failed", "steps_completed": 2,
+            "step_e2e_tolerated": tolerated,
+        }), encoding="utf-8")
+        state = None
+    text = rs.render_run_summary(state, pr_note="final quality gate failed")
+    assert "`failed` · steps **2/2**" in text
+    assert "PR **none** — final quality gate failed" in text
+    assert "| ❌❌❌ | step e2e tolerated |" in text
+    assert "| ✅ | shipped |" in text
+    assert f"**Failed suites deferred to the final gate**\n\n- `{suite}`" in text
 
 
 def test_render_zero_progress_round_says_the_fix_changed_nothing(ws):

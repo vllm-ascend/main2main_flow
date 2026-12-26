@@ -7,8 +7,7 @@ adapter touched, and whether a PR was opened.  It is appended to
 ``$GITHUB_STEP_SUMMARY`` and written to ``workspace/run_result.md`` so the
 artifact carries the same text.
 
-Everything except the PR url is read back off disk rather than out of
-Main2MainState: the workspace files are the artifact of record, and reading
+The workspace files are the artifact of record, and reading
 them keeps the renderer correct for a run that died halfway (the flow calls it
 from ``run()``'s finally, so it also fires on the exception path).  The PR url
 is the exception because ``push_to_github`` returns it and pr_ci_monitor
@@ -287,6 +286,8 @@ def _round_glyph(round_data: dict[str, Any]) -> str:
 def _outcome(view: dict[str, Any], index: int, done: int) -> str:
     """One short phrase for why this step ended where it did."""
     if index < done:
+        if view.get("tolerated"):
+            return "step e2e tolerated"
         if view["status"] == "noop":
             return "shipped (no-op)"
         if view["no_progress"]:
@@ -396,6 +397,11 @@ def _render_step_details(view: dict[str, Any]) -> list[str]:
                 f"| {_fmt_elapsed(round_data.get('elapsed_s'))} |")
         lines.append("")
 
+    if view.get("tolerated"):
+        lines += ["**Failed suites deferred to the final gate**", ""]
+        lines.extend(f"- `{name}`" for name in view["tolerated"])
+        lines.append("")
+
     lines.append(f"**core changes**{_upstream_source(view['summary'])}")
     lines.append("")
     if view["status"] == "noop":
@@ -431,6 +437,11 @@ def render_run_summary(state: Any, pr_url: str = "",
         _status_from_state(state)
     views = [_step_view(s) for s in steps]
     done = max(0, min(int(status.get("steps_completed") or 0), len(views)))
+    # The last round stays red even when the step can proceed. The final
+    # gate has its own verdict, so never infer a pass from the step count.
+    tolerated = status.get("step_e2e_tolerated", getattr(state, "step_e2e_tolerated", {}))
+    for view in views[:done]:
+        view["tolerated"] = tolerated.get(view["id"], [])
     done_commits = sum(v["commits"] for v in views[:done])
     total_commits = plan.get("total_commits") or sum(v["commits"] for v in views)
     reached = (status.get("reached_commit") or "")[:8] or "—"

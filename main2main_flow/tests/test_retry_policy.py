@@ -29,6 +29,8 @@ import json
 import subprocess
 from types import SimpleNamespace
 
+import pytest
+
 from main2main_flow import flow as flow_mod
 
 
@@ -64,6 +66,82 @@ def test_e2e_exhaustion_reverts_partial(monkeypatch):
     f.process_steps()
     assert reverts == ["step step-1 e2e exhausted"]
     assert f.state.final_status == flow_mod.UpgradePartial
+
+
+def _step_with_failures(monkeypatch, tmp_path, outcomes):
+    """Drive the real step loop and verdict parser without an adapter or NPU."""
+    f = _make_flow()
+    f.state.vllm_ascend_path = str(tmp_path)
+    f.state.changed_files = ["vllm_ascend/utils.py"]
+    monkeypatch.setenv("MAIN2MAIN_GATE_E2E_TOLERATE_FAILURES", "1")
+    monkeypatch.setenv("MAIN2MAIN_E2E_STOPLOSS_ROUNDS", "3")
+    monkeypatch.setattr(flow_mod, "WORKSPACE_DIR", tmp_path)
+    monkeypatch.setattr(flow_mod, "build_test_errors_detail", lambda *a: None)
+    monkeypatch.setattr(flow_mod, "_resolve_test_cases", lambda: ["a.py", "b.py"])
+    monkeypatch.setattr(flow_mod, "submit_step_lesson", lambda *a: pytest.fail("no verified fix"))
+    monkeypatch.setattr(flow_mod, "run_git", lambda *a: "")
+    monkeypatch.setattr(flow_mod.subprocess, "run", lambda *a, **kw: None)
+    monkeypatch.setattr(f, "_revert_working_tree", lambda reason: None)
+    monkeypatch.setattr(f, "_working_tree_diff_sha", lambda _: str(f.state.retry_count))
+    calls = []
+
+    def adapt():
+        if f.state.current_step:
+            assert not f.state.test_errors
+        f.state.cur_vllm_commit = f.state.steps[f.state.current_step]["end_commit"]
+        return True
+
+    def e2e(step_id, cases):
+        calls.append((step_id, cases))
+        failures = outcomes if step_id == "step-1" else {}
+        return {"ci_result": "failed" if failures else "passed",
+                "can_commit": not failures,
+                "suite_results": {
+                    t: {"test": t, "ci_result": verdict, "run_suite_exit_code": code}
+                    for t, (verdict, code) in failures.items()}}
+
+    monkeypatch.setattr(f, "_ai_analysis", adapt)
+    monkeypatch.setattr(f, "_run_e2e_cases", e2e)
+    return f, calls
+
+
+@pytest.mark.parametrize("stop", ["stop_loss", "budget", "unchanged_diff"])
+def test_tolerance_only_after_step_retries(monkeypatch, tmp_path, stop):
+    f, calls = _step_with_failures(monkeypatch, tmp_path, {"a.py": ("failed", 1)})
+    expected = 3
+    if stop == "budget":
+        monkeypatch.setenv("MAIN2MAIN_E2E_STOPLOSS_ROUNDS", "10")
+        expected = flow_mod._MAX_E2E_ROUNDS
+    if stop == "unchanged_diff":
+        monkeypatch.setattr(f, "_working_tree_diff_sha", lambda _: "same")
+        expected = 1  # Two attempts at fixing the same tested tree.
+    f.state.steps.append({"id": "step-2", "end_commit": "ccc"})
+    f.state.total_steps = 2
+    f.process_steps()
+    assert calls == ([("step-1", ["a.py", "b.py"])]
+                     + [("step-1", ["a.py"])] * (expected - 1)
+                     + [("step-2", ["a.py", "b.py"])])
+    assert f.state.current_step == 2 and f.state.retry_count == 0
+    assert f.state.last_verified_commit == "ccc"
+    assert f.state.last_step_e2e_passed
+    assert f.state.step_e2e_tolerated == {"step-1": ["a.py"]}
+
+
+@pytest.mark.parametrize("limit, failures", [
+    ("0", {"a.py": ("failed", 1)}),
+    ("1", {"a.py": ("failed", 1), "b.py": ("failed", 1)}),
+    ("2", {"a.py": ("failed", 1), "b.py": ("failed", 4)}),
+    ("1", {"a.py": ("failed", -9)}),
+    ("1", {"a.py": ("summary_error", 1)}),
+    ("1", {"a.py": ("harness_error", 1)}),
+])
+def test_step_tolerance_rejects_non_test_errors_and_overflow(monkeypatch, tmp_path, limit, failures):
+    f, _ = _step_with_failures(monkeypatch, tmp_path, failures)
+    monkeypatch.setenv("MAIN2MAIN_GATE_E2E_TOLERATE_FAILURES", limit)
+    f.process_steps()
+    assert f.state.current_step == 0
+    assert f.state.final_status == flow_mod.UpgradePartial
+    assert not f.state.step_e2e_tolerated
 
 
 def _e2e_with_blockings(f, blockings):

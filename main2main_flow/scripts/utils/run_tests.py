@@ -1091,25 +1091,22 @@ def _run_to_log(command: list[str], cwd: Path, log_path: Path,
                     if now > deadline:
                         ts_print(f"\n  [TIMEOUT] suite exceeded {timeout_s}s, killing process group",
                                  flush=True)
-                        try:
-                            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-                        except (ProcessLookupError, PermissionError):
-                            proc.kill()
-                        killed = True
-                        killed_at = now
-                        continue
-                    if hang_quiet_s and now - last_output > hang_quiet_s:
+                    elif hang_quiet_s and now - last_output > hang_quiet_s:
                         ts_print(f"\n  [HANG] no output for {hang_quiet_s}s "
                                  f"(likely engine/executor hang), killing "
                                  f"process group before the {timeout_s}s "
                                  f"suite timeout", flush=True)
+                    else:
+                        continue
+                    if os.name == "nt":
+                        proc.kill()
+                    else:
                         try:
                             os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
                         except (ProcessLookupError, PermissionError):
                             proc.kill()
-                        killed = True
-                        killed_at = now
-                        continue
+                    killed = True
+                    killed_at = now
                     continue
                 if line is None:
                     break
@@ -1125,7 +1122,9 @@ def _run_to_log(command: list[str], cwd: Path, log_path: Path,
             else:
                 proc.wait()
 
-    return proc.returncode
+    # Windows TerminateProcess exits with 1, which would otherwise look
+    # like an ordinary pytest failure eligible for the E2E allowance.
+    return -9 if killed and os.name == "nt" else proc.returncode
 
 
 def _run_summary(ci_log_summary: Path, log_path: Path, summary_path: Path,
@@ -1685,6 +1684,32 @@ def _run_one_test(cmd: list[str], log_path: Path, summary_path: Path,
 # main entry point
 # =============================================================================
 
+def _use_vllm_checkout(vllm_path: Path, ascend_path: Path, env: dict[str, str]) -> None:
+    """Keep the local gate on the verified source tree after a step rollback."""
+    # setup_env installs a copy. Checking out the previous commit leaves the
+    # failed step's copy in site-packages (run 51818474811).
+    root = vllm_path.resolve()
+    existing = env.get("PYTHONPATH")
+    env["PYTHONPATH"] = str(root) + (os.pathsep + existing if existing else "")
+
+    # Resolve as pytest will, including the working directory. Avoid importing
+    # torch or initializing the accelerator in this preflight.
+    expected = root / "vllm" / "__init__.py"
+    try:
+        probe = subprocess.run(
+            [sys.executable, "-c", "import importlib.util; "
+             "spec = importlib.util.find_spec('vllm'); print(spec and spec.origin)"],
+            cwd=ascend_path, env=env, capture_output=True, text=True, timeout=30,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise RunTestsError(f"Could not probe the vLLM checkout: {exc}") from exc
+    origin = probe.stdout.strip().split("\n")[-1]
+    if probe.returncode or not origin or Path(origin).resolve() != expected.resolve():
+        detail = probe.stderr.strip()[-300:] if probe.returncode else origin
+        raise RunTestsError(f"Expected vLLM at {expected}, probe returned {detail or 'no path'}")
+    ts_print(f"  Local E2E vLLM source: {origin}")
+
+
 def run_tests(
     vllm_path: str | Path,
     vllm_commit: str,
@@ -1710,6 +1735,7 @@ def run_tests(
     pair_aligned_devices: bool = False,
     preserve_order: bool = False,
     scheduler: str = "rolling",
+    use_vllm_source: bool = False,
 ) -> dict:
     """Run end-to-end tests for a main2main step.
 
@@ -1720,6 +1746,8 @@ def run_tests(
                     E2E exec workflow already checked out the signal
                     branch and installed editable packages — re-running
                     setup_env would reset the tree and reinstall).
+        use_vllm_source: Prepend the checked-out vLLM tree to the local
+                         pytest environment and verify its import path.
         card_overrides: Per-test card counts (authoritative over the path
                         heuristic — test_config.yaml routing can differ,
                         e.g. 310p_x4 for a one_card path, a3_x2 for NPU
@@ -1776,12 +1804,12 @@ def run_tests(
         _ensure_container_running(remote_host, remote_container)
 
     # ---- step 2.5: auto-detect cards ----
-    if remote_host and remote_container:
-        cq = shlex.quote(remote_container)
-        run_cmd = lambda cmd: _ssh(remote_host, f"docker exec {cq} sh -c {shlex.quote(cmd)}",
-                                   capture_output=True, text=True)
-    else:
-        run_cmd = lambda cmd: subprocess.run(["sh", "-c", cmd], capture_output=True, text=True)
+    def run_cmd(cmd: str):
+        if remote_host and remote_container:
+            cq = shlex.quote(remote_container)
+            return _ssh(remote_host, f"docker exec {cq} sh -c {shlex.quote(cmd)}",
+                        capture_output=True, text=True)
+        return subprocess.run(["sh", "-c", cmd], capture_output=True, text=True)
 
     total_cards, phy_ids = _detect_cards(run_cmd)
     label = "on remote" if remote_host else "local"
@@ -1923,6 +1951,8 @@ def run_tests(
         return {"can_commit": True}
 
     # ---- step 7.5: collect-only preflight (local only) ----
+    if use_vllm_source and not remote_host and not mock:
+        _use_vllm_checkout(vllm_path, ascend_path, env)
     if not remote_host and not skip_setup:
         _collect_only_check(ascend_path, test_files, env)
 

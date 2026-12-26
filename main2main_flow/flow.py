@@ -460,7 +460,7 @@ def _gate_e2e_summary() -> str:
     if data.get("status") == "tolerated":
         tolerated = data.get("tolerated_failing") or final.get("failing") or []
         shown = ", ".join(tolerated[:3]) + (" …" if len(tolerated) > 3 else "")
-        line += (f" — {len(tolerated)} own-diff suite(s) accepted as known red "
+        line += (f" — {len(tolerated)} failing suite(s) accepted "
                  f"by MAIN2MAIN_GATE_E2E_TOLERATE_FAILURES={data.get('tolerance')}"
                  f" (upstream CI verifies): {shown}")
     elif data.get("status") == "inherited":
@@ -508,6 +508,13 @@ def _gate_e2e_tolerance_limit() -> int:
         return 0
 
 
+def _ordinary_e2e_failure(suite: dict) -> bool:
+    """Only pytest's tests-failed exit qualifies, never a broken runner."""
+    return (suite.get("ci_result") == "failed"
+            and suite.get("run_suite_exit_code") == 1
+            and not suite.get("summary_error"))
+
+
 def _apply_gate_e2e_tolerance(status: str, failing: list[str],
                               collection_errors: set[str],
                               result_out: dict) -> str:
@@ -522,16 +529,19 @@ def _apply_gate_e2e_tolerance(status: str, failing: list[str],
     limit = _gate_e2e_tolerance_limit()
     if limit <= 0 or status not in _GATE_E2E_TOLERABLE_STATUSES:
         return status
-    red = [t for t in failing if t not in collection_errors]
-    if not red or len(red) > limit:
+    # A collection failure remains blocking even when another suite also
+    # failed normally and the delta retry only ran that second suite.
+    statics = result_out.get("statics", [])
+    if (collection_errors or not failing or len(failing) > limit
+            or (statics and not statics[-1]["passed"])):
         return status
-    shown = ", ".join(red[:3]) + (" …" if len(red) > 3 else "")
-    ts_print(f"[gate_e2e] TOLERATED: {len(red)}/{limit} suite(s) still red "
+    shown = ", ".join(failing[:3]) + (" …" if len(failing) > 3 else "")
+    ts_print(f"[gate_e2e] TOLERATED: {len(failing)}/{limit} suite(s) still red "
              f"({shown}) — shipping with the failure recorded; upstream CI "
              f"is the verifier (MAIN2MAIN_GATE_E2E_TOLERATE_FAILURES)")
     result_out["tolerated"] = True
     result_out["tolerance"] = limit
-    result_out["tolerated_failing"] = list(red)
+    result_out["tolerated_failing"] = list(failing)
     return "tolerated"
 
 
@@ -833,6 +843,10 @@ class Main2MainState(BaseModel):
     # many no-op steps stacked up.
     last_step_e2e_passed: bool = False
 
+    # Provisional only. The final gate must re-run these selectors even
+    # when a subsequent step passed or the extended set excludes them.
+    step_e2e_tolerated: dict[str, list[str]] = {}
+
     # Set by _ai_analysis: True if the adapter's analysis found the step
     # needs no vllm-ascend code change.  process_steps skips the per-step
     # e2e for such steps and leaves last_step_e2e_passed False, so the
@@ -846,12 +860,17 @@ class Main2MainState(BaseModel):
     # re-read the entire codebase from scratch on every attempt.
     qa_session_id: str = ""
 
-    # Last vllm commit that actually passed e2e tests (not just was adapted)
+    # Last committed step, including no-ops and steps awaiting final E2E.
     last_verified_commit: str = ""
 
     # Local path to vllm-report checkout (cloned in initialize). Empty if
     # clone failed - adapter degrades to grep-based code exploration.
     vllm_report_path: str = ""
+
+    @property
+    def deferred_e2e_cases(self) -> list[str]:
+        return sorted({case for cases in self.step_e2e_tolerated.values()
+                       for case in cases})
 
 
 class Main2MainFlow:
@@ -1379,6 +1398,8 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
                                or self.state.cur_vllm_commit),
                 "error": crash,
             }
+            if self.state.step_e2e_tolerated:
+                status_json["step_e2e_tolerated"] = self.state.step_e2e_tolerated
             WORKSPACE_DIR.mkdir(parents=True, exist_ok=True)
             (WORKSPACE_DIR / FINAL_STATUS_FILE).write_text(
                 json.dumps(status_json, indent=2, ensure_ascii=False) + "\n",
@@ -1899,6 +1920,7 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
         stoploss_rounds = _e2e_stop_loss_rounds()
         self._last_e2e_blocking: list[str] | None = None
         self._last_e2e_cases: list[str] | None = None
+        self._last_e2e_tolerable = False
         # Cases the NEXT fix round must re-run (set by _run_e2e_test).
         self._e2e_retry_cases: list[str] = []
         while self.state.current_step < self.state.total_steps:
@@ -1925,33 +1947,29 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
             # (env-flake claims now need per-failure evidence) and re-analyze
             # WITHOUT burning another e2e round.  Second occurrence: no
             # progress is possible — fail the step.
+            stop_reason = ""
             if self.state.retry_count > 0:
                 diff_sha = self._working_tree_diff_sha(ascend_path)
                 if diff_sha and diff_sha == last_tested_diff_sha:
                     if noop_fix_retried:
-                        ts_print(f"[process_steps] {step_id}: fix attempt made "
-                                 f"no diff change again ({diff_sha[:12]}) — "
-                                 f"same code cannot fix the same e2e failures, "
-                                 f"giving up")
-                        self._revert_working_tree(
-                            f"step {step_id} no-op fix loop")
-                        self.state.final_status = UpgradePartial
-                        return
-                    step_dir = WORKSPACE_DIR / STEPS_DIR / step["id"]
-                    warn_path = step_dir / "zero-progress-fix-warning.txt"
-                    warn_path.parent.mkdir(parents=True, exist_ok=True)
-                    warn_path.write_text(
-                        ZERO_PROGRESS_FIX_WARNING.format(
-                            round=self.state.retry_count, sha=diff_sha[:12]),
-                        encoding="utf-8")
-                    self.state.test_errors = [str(warn_path)] + list(
-                        self.state.test_errors)
-                    noop_fix_retried = True
-                    ts_print(f"[process_steps] {step_id}: fix attempt changed "
-                             f"nothing (diff {diff_sha[:12]} already tested "
-                             f"and failed) — re-analyzing with a warning, "
-                             f"no e2e")
-                    continue
+                        # Reuse the verdict only on this exact tested tree.
+                        stop_reason = "no-op fix loop"
+                    else:
+                        step_dir = WORKSPACE_DIR / STEPS_DIR / step["id"]
+                        warn_path = step_dir / "zero-progress-fix-warning.txt"
+                        warn_path.parent.mkdir(parents=True, exist_ok=True)
+                        warn_path.write_text(
+                            ZERO_PROGRESS_FIX_WARNING.format(
+                                round=self.state.retry_count, sha=diff_sha[:12]),
+                            encoding="utf-8")
+                        self.state.test_errors = [str(warn_path)] + list(
+                            self.state.test_errors)
+                        noop_fix_retried = True
+                        ts_print(f"[process_steps] {step_id}: fix attempt changed "
+                                 f"nothing (diff {diff_sha[:12]} already tested "
+                                 f"and failed) — re-analyzing with a warning, "
+                                 f"no e2e")
+                        continue
                 noop_fix_retried = False
 
             # No-op step (adapter found no vllm-ascend code change): skip
@@ -1981,9 +1999,12 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
                 self._e2e_retry_cases = []
                 continue
 
-            last_tested_diff_sha = self._working_tree_diff_sha(ascend_path)
-            test_pass = self._run_e2e_test()
-            if not test_pass:
+            test_pass = False
+            if not stop_reason:
+                last_tested_diff_sha = self._working_tree_diff_sha(ascend_path)
+                self._last_e2e_tolerable = False
+                test_pass = self._run_e2e_test()
+            if not stop_reason and not test_pass:
                 cur_blocking = list(self._last_e2e_blocking or [])
                 cur_cases = list(self._last_e2e_cases or [])
                 if not (cur_blocking or cur_cases):
@@ -2011,46 +2032,41 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
                              f"{', '.join(cur_blocking[:3])}) — fix not "
                              f"converging, stop-loss before burning another "
                              f"e2e round")
-                    self._revert_working_tree(
-                        f"step {step_id} e2e stop-loss (unchanged failing set)")
+                    stop_reason = "e2e stop-loss (unchanged failing set)"
+                else:
+                    self.state.retry_count += 1
+                    if self.state.retry_count >= _MAX_E2E_ROUNDS:
+                        stop_reason = "e2e exhausted"
+                    else:
+                        continue
+
+            if stop_reason:
+                failed = sorted(set(self._last_e2e_blocking or []))
+                if not (self._last_e2e_tolerable
+                        and 0 < len(failed) <= _gate_e2e_tolerance_limit()):
+                    self._revert_working_tree(f"step {step_id} {stop_reason}")
                     self.state.final_status = UpgradePartial
                     return
-            else:
-                identical_e2e_rounds = 0
-                last_e2e_blocking = None
-                last_e2e_cases = None
-            if test_pass:
-                # The step needed >=1 E2E fix round (retry_count >= 1): the
-                # first adaptation wasn't right — record it as a lesson so
-                # future runs fix it in one pass (persisted + pushed at the
-                # end of the run by persist_lessons).
-                if self.state.retry_count >= 1:
-                    submit_step_lesson(self.state.vllm_report_path, step_id)
-                # Commit the successful adaptations so they survive a future
-                # step failure and become part of the baseline for the next run.
-                run_git(ascend_path, "add", "-A")
-                subprocess.run(["git", "commit", "-s", "-m",
-                                f"main2main: step {step_id} ({step['end_commit'][:8]})"],
-                               cwd=ascend_path, capture_output=True)
-                self.state.current_step += 1
-                self.state.retry_count = 0
-                self.state.last_verified_commit = self.state.cur_vllm_commit
-                last_e2e_blocking = None
-                last_e2e_cases = None
-                self._e2e_retry_cases = []
-                continue
-            else:
-                self.state.retry_count += 1
-                if self.state.retry_count >= _MAX_E2E_ROUNDS:
-                    # Revert the broken adaptation (passed pre_ci/critic but
-                    # failed e2e) so it doesn't leak into generate_final_post's
-                    # squash via `git add -A`. Same revert as Path A above.
-                    ts_print(f"[process_steps] {step_id}: e2e exhausted retries, "
-                             f"reverting to last committed state")
-                    self._revert_working_tree(f"step {step_id} e2e exhausted")
-                    self.state.final_status = UpgradePartial
-                    return
-                continue
+                self.state.step_e2e_tolerated[step_id] = failed
+                self.state.last_step_e2e_passed = False
+                self.state.test_errors = []
+                ts_print(f"[process_steps] {step_id}: {stop_reason}, "
+                         f"deferring to final E2E: {', '.join(failed)}")
+            elif self.state.retry_count >= 1:
+                # Only a verified fix can serve as a successful lesson.
+                submit_step_lesson(self.state.vllm_report_path, step_id)
+
+            run_git(ascend_path, "add", "-A")
+            subprocess.run(["git", "commit", "-s", "-m",
+                            f"main2main: step {step_id} ({step['end_commit'][:8]})"],
+                           cwd=ascend_path, capture_output=True)
+            self.state.current_step += 1
+            self.state.retry_count = 0
+            self.state.last_verified_commit = self.state.cur_vllm_commit
+            identical_e2e_rounds = 0
+            last_e2e_blocking = None
+            last_e2e_cases = None
+            self._e2e_retry_cases = []
         self.state.final_status = UpgradeCompleted
 
     def _working_tree_diff_sha(self, ascend_path: str) -> str:
@@ -2451,7 +2467,8 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
         # The regression e2e is the last guarantee before push when the
         # cumulative state is unvalidated: the LAST step skipped its
         # per-step e2e (no-op judgment may be wrong) or failed.
-        need_regression_e2e = not self.state.last_step_e2e_passed
+        need_regression_e2e = (not self.state.last_step_e2e_passed
+                               or bool(self.state.step_e2e_tolerated))
         e2e_attempts_left = 4
         # MAIN2MAIN_EXTENDED_E2E=0 escapes to the legacy 23-case regression
         # e2e (same-tree flake retry + revert semantics, _run_e2e_test_for_
@@ -2897,6 +2914,21 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
         # kept, remaining failures stay visible in the PR CI.
         return False
 
+    def _gate_step_cases(self, *, full: bool) -> tuple[list[str], set[str]]:
+        """Return step selectors to run and the subset requiring results.
+
+        A reduced fix can change other tests. If no later step validated
+        the cumulative tree, cover the whole allowlist once at the gate.
+        A single retry node under an allowlisted file must not cause the
+        same failure to be counted twice.
+        """
+        cases = list(_resolve_test_cases() or []) if full else []
+        required = set()
+        for case in self.state.deferred_e2e_cases:
+            selector = next((t for t in cases if case.startswith((t + "::", t + "["))), case)
+            required.add(selector)
+        return list(dict.fromkeys([*cases, *sorted(required)])), required
+
     def _run_gate_e2e(self, gate_dir: Path) -> dict:
         """Gate main-lane e2e: the extended coverage set, triaged on failure.
 
@@ -3028,7 +3060,15 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
                 pruned = prune_fixed_set(
                     ascend_path, _resolve_gate_e2e_policy_cases(), fixed)
                 source = "test_policy.json extended_e2e"
-            cases = pruned["cases"]
+            # The wide policy subtracts the step allowlist. Restore the
+            # required coverage AFTER pruning, even for an empty set.
+            step_cases, deferred = self._gate_step_cases(
+                full=bool(self.state.step_e2e_tolerated) and not self.state.last_step_e2e_passed)
+            cases = list(dict.fromkeys([*pruned["cases"], *step_cases]))
+            if deferred:
+                result_out["step_e2e_tolerated"] = self.state.step_e2e_tolerated
+                ts_print(f"[gate_e2e] rechecking {len(deferred)} deferred "
+                         f"step suite(s): {', '.join(sorted(deferred))}")
             result_out.update({
                 "mode": mode if override is None else "override",
                 "cases_total": len(cases),
@@ -3085,9 +3125,8 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
             deadline = (time.monotonic() + max_min * 60
                         if max_min > 0 else None)
 
-            # Same env shape as the legacy regression e2e: vllm didn't
-            # change, skip the reinstall; keep the ascend tree (setup_env
-            # would otherwise reset it and discard the gate's fixes).
+            # A partial run can have a newer installed vLLM than the
+            # checkout. Test the checkout without resetting the Ascend tree.
             saved_skip_pip = os.environ.get("SKIP_PIP_INSTALL", "")
             saved_keep_branch = os.environ.get("MAIN2MAIN_KEEP_BRANCH", "")
             os.environ["SKIP_PIP_INSTALL"] = "true"
@@ -3103,10 +3142,13 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
             # until a post-fix statics recheck actually passed (the outer
             # gate loop keys its statics memo on it).
             statics_verified_sha: str | None = None
+            unverified_edit = False
             try:
                 while True:
                     if deadline and time.monotonic() > deadline:
-                        status = "time_budget"
+                        # A pre-fix failure count says nothing about a new
+                        # tree that never got its post-fix E2E run.
+                        status = "unverified_fix" if unverified_edit else "time_budget"
                         ts_print("[gate_e2e] wall-clock budget reached, "
                                  "stopping")
                         break
@@ -3147,6 +3189,7 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
                             # fixes as uncommitted changes; patch_path is
                             # unused because KEEP_BRANCH was set.
                             skip_setup=True,
+                            use_vllm_source=True,
                         )
                     finally:
                         self._quarantine_test_artifacts(
@@ -3155,9 +3198,17 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
                     result_path = (gate_dir / GATE_E2E_STEP_ID / "tests"
                                    / f"round-{round_no}-result.json")
                     suites = result.get("suite_results", {})
+                    # run_tests drops missing selectors. Losing a previously
+                    # failing test must never turn a gate green.
+                    unverified_edit = False
+                    missing = sorted(deferred.intersection(pending) - suites.keys())
+                    if missing:
+                        result_out["missing_deferred"] = missing
+                        raise RunTestsError(f"Missing deferred E2E results: {missing}")
                     failing = sorted(
                         t for t, r in suites.items()
-                        if r.get("ci_result") not in PASS_RESULTS)
+                        if r.get("ci_result") not in PASS_RESULTS
+                        or (t in deferred and r.get("run_suite_exit_code") == 4))
                     new_collection = [
                         t for t in failing
                         if suites[t].get("run_suite_exit_code") == 4]
@@ -3181,6 +3232,14 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
                     })
                     real_failing = [t for t in failing
                                     if t not in set(collection_errors)]
+                    if (result.get("ci_result") in ("harness_error", "summary_error")
+                            or (result.get("ci_result") == "failed" and not failing)
+                            or any(not _ordinary_e2e_failure(suites[t])
+                                   for t in real_failing)):
+                        status = "error"
+                        ts_print("[gate_e2e] invalid test run or incomplete "
+                                 "summary, cannot apply E2E tolerance")
+                        break
                     if failing and real_failing and not flake_retried:
                         # Delta re-run of just the failed suites: a flaky
                         # regression must not burn an adapter round (the
@@ -3317,7 +3376,11 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
                     static_passed_sha = self._working_tree_diff_sha(
                         ascend_path)
                     statics_verified_sha = static_passed_sha
-                    pending = real_failing
+                    unverified_edit = True
+                    # The adapter changed the tested tree. Recheck every
+                    # provisional failure on that tree alongside the delta.
+                    pending = sorted((set(real_failing) | deferred)
+                                     - set(collection_errors))
             finally:
                 if saved_skip_pip:
                     os.environ["SKIP_PIP_INSTALL"] = saved_skip_pip
@@ -3443,6 +3506,7 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
         os.environ["SKIP_PIP_INSTALL"] = "true"
         os.environ["MAIN2MAIN_KEEP_BRANCH"] = "true"
         before_untracked = self._snapshot_untracked(ascend_path)
+        cases, deferred = self._gate_step_cases(full=True)
         try:
             try:
                 result = run_tests(
@@ -3459,7 +3523,8 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
                     ascend_commit=self.state.cur_ascend_commit,
                     patch_path=str(patch_path),
                     step_id=step_id,
-                    test_cases=_resolve_test_cases(),
+                    test_cases=cases,
+                    use_vllm_source=True,
                     test_timeouts=_resolve_test_timeouts(),
                     remote=os.getenv("MAIN2MAIN_RUN_TESTS_REMOTE") or None,
                     round_number=0,
@@ -3491,6 +3556,12 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
                 os.environ.pop("MAIN2MAIN_KEEP_BRANCH", None)
 
         test_passed = result.get("can_commit", False)
+        for case in deferred:
+            suite = result.get("suite_results", {}).get(case, {})
+            if (suite.get("ci_result") not in PASS_RESULTS
+                    or suite.get("run_suite_exit_code") == 4):
+                ts_print(f"[final_quality_gate] deferred case not verified: {case}")
+                return False
         ts_print(f"\n[final_quality_gate] regression e2e: {'PASSED' if test_passed else 'FAILED'}")
         return test_passed
 
@@ -3765,7 +3836,7 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
                 p = Path(raw)
                 if p.is_absolute():
                     try:
-                        files.add(str(p.resolve().relative_to(ascend_root)))
+                        files.add(p.resolve().relative_to(ascend_root).as_posix())
                     except ValueError:
                         pass
                 elif re.match(r"^(?:vllm_ascend|tests|examples)/", raw):
@@ -4562,6 +4633,11 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
             suites = result.get("suite_results") or []
             if isinstance(suites, dict):
                 suites = list(suites.values())
+            self._last_e2e_tolerable = (
+                result.get("ci_result") == "failed"
+                and all(isinstance(r, dict) and r.get("test")
+                        and (r.get("ci_result") in PASS_RESULTS
+                             or _ordinary_e2e_failure(r)) for r in suites))
             self._last_e2e_blocking = sorted(
                 r.get("test", "") for r in suites
                 if isinstance(r, dict) and r.get("ci_result") not in PASS_RESULTS
@@ -5182,6 +5258,8 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
             "old_commit": self.state.base_commit,
             "new_commit": self.state.target_commit or self.state.cur_vllm_commit,
         }
+        if self.state.step_e2e_tolerated:
+            status_json["step_e2e_tolerated"] = self.state.step_e2e_tolerated
         (WORKSPACE_DIR / FINAL_STATUS_FILE).write_text(
             json.dumps(status_json, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
         )

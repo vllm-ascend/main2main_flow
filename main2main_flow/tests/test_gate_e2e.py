@@ -421,6 +421,81 @@ def test_tolerance_flag_parsing(monkeypatch):
     assert flow_mod._gate_e2e_tolerance_limit() == 2
 
 
+def test_gate_rechecks_deferred_cases_with_one_shared_limit(monkeypatch, tmp_path):
+    f = _gate_e2e_flow(monkeypatch, tmp_path, cases=[CASE_B, CASE_C])
+    f.state.last_step_e2e_passed = True
+    f.state.step_e2e_tolerated = {"step-1": [CASE_A], "step-2": [CASE_A, CASE_B]}
+    monkeypatch.setenv("MAIN2MAIN_GATE_E2E_TOLERATE_FAILURES", "1")
+    monkeypatch.setenv("MAIN2MAIN_EXTENDED_FIX_ROUNDS", "0")
+    _triage(monkeypatch, f, [])
+    calls = _script_run_tests(monkeypatch, f, [
+        _rt_result(dict([_suite(CASE_A), _suite(CASE_B, "passed"), _suite(CASE_C)])),
+        _rt_result(dict([_suite(CASE_A), _suite(CASE_C)]))])
+    out = f._run_gate_e2e(tmp_path / "quality_gate")
+    assert sorted(calls[0]["test_cases"]) == [CASE_A, CASE_B, CASE_C]
+    assert calls[1]["test_cases"] == [CASE_A, CASE_C]
+    assert out["step_e2e_tolerated"] == f.state.step_e2e_tolerated
+    assert out["status"] == "exhausted"  # one deferred and one new failure
+
+
+def test_last_step_reduced_failure_gets_full_confirmation(monkeypatch, tmp_path):
+    f = _gate_e2e_flow(monkeypatch, tmp_path, cases=[])
+    f.state.step_e2e_tolerated = {"step-1": [CASE_A + "::test_x[one]"]}
+    monkeypatch.setattr(flow_mod, "_resolve_test_cases", lambda: [CASE_A, CASE_B])
+    monkeypatch.setenv("MAIN2MAIN_GATE_E2E_TOLERATE_FAILURES", "1")
+    _triage(monkeypatch, f, ["outside.py"])
+    calls = _script_run_tests(monkeypatch, f, [
+        _rt_result(dict([_suite(CASE_A), _suite(CASE_B, "passed")])),
+        _rt_result(dict([_suite(CASE_A)]))])
+    out = f._run_gate_e2e(tmp_path / "quality_gate")
+    assert calls[0]["test_cases"] == [CASE_A, CASE_B]
+    assert out["status"] == "tolerated"
+    assert out["tolerated_failing"] == [CASE_A]
+
+
+def test_gate_rejects_dropped_deferred_result(monkeypatch, tmp_path):
+    f = _gate_e2e_flow(monkeypatch, tmp_path, cases=[])
+    f.state.last_step_e2e_passed = True
+    f.state.step_e2e_tolerated = {"step-1": [CASE_A]}
+    monkeypatch.setenv("MAIN2MAIN_GATE_E2E_TOLERATE_FAILURES", "10")
+    calls = _script_run_tests(monkeypatch, f, [_rt_result({})])
+    out = f._run_gate_e2e(tmp_path / "quality_gate")
+    assert calls[0]["test_cases"] == [CASE_A]
+    assert out["status"] == "error"
+    assert out["missing_deferred"] == [CASE_A]
+
+
+def test_mixed_collection_error_retained_across_delta(monkeypatch, tmp_path):
+    f = _gate_e2e_flow(monkeypatch, tmp_path)
+    monkeypatch.setenv("MAIN2MAIN_GATE_E2E_TOLERATE_FAILURES", "5")
+    _triage(monkeypatch, f, ["outside.py"])
+    _script_run_tests(monkeypatch, f, [
+        _rt_result(dict([_suite(CASE_A, exit_code=4), _suite(CASE_B)])),
+        _rt_result(dict([_suite(CASE_B)]))])
+    out = f._run_gate_e2e(tmp_path / "quality_gate")
+    assert out["collection_errors"] == [CASE_A]
+    assert out["status"] == "inherited"
+    assert "tolerated" not in out
+
+
+def test_expired_after_gate_edit_cannot_tolerate_old_results(monkeypatch, tmp_path):
+    f = _gate_e2e_flow(monkeypatch, tmp_path)
+    f.state.step_e2e_tolerated = {"step-1": [CASE_A]}
+    f.state.last_step_e2e_passed = True
+    monkeypatch.setenv("MAIN2MAIN_GATE_E2E_TOLERATE_FAILURES", "1")
+    monkeypatch.setenv("MAIN2MAIN_EXTENDED_MAX_MIN", "1")
+    _triage(monkeypatch, f, [])
+    _script_run_tests(monkeypatch, f, [_rt_result(dict([_suite(CASE_A)]))])
+    fixes = _capture_adapter(monkeypatch, f)
+    monkeypatch.setattr(f, "_working_tree_diff_sha", lambda *_: str(len(fixes)))
+    monkeypatch.setattr(flow_mod, "build_test_errors_detail", lambda *a: None)
+    monkeypatch.setattr(flow_mod, "run_final_quality_gate", lambda **kw: (True, []))
+    monkeypatch.setattr(flow_mod, "time", SimpleNamespace(monotonic=lambda: 100 if fixes else 0))
+    out = f._run_gate_e2e(tmp_path / "quality_gate")
+    assert out["status"] == "unverified_fix"
+    assert len(fixes) == 1
+
+
 def test_round_quarantines_artifact_created_during_the_run(monkeypatch,
                                                            tmp_path):
     """A file the test run drops must not enter the diff it is checked with.
@@ -804,6 +879,24 @@ def test_gate_loop_inherited_verdict_blocks(monkeypatch, tmp_path):
     assert f._final_quality_gate() is False
     assert len(e2e_calls) == 1
     assert smoke_calls == []  # the gate broke before the smoke
+
+
+def test_deferred_step_forces_gate_even_after_later_green_step(monkeypatch, tmp_path):
+    f, smoke_calls = _loop_flow(monkeypatch, tmp_path)
+    f.state.last_step_e2e_passed = True
+    f.state.step_e2e_tolerated = {"step-1": [CASE_A]}
+    calls = []
+
+    def run(**kwargs):
+        calls.append(kwargs)
+        return _rt_result(dict([_suite(CASE_A, "passed")]))
+
+    monkeypatch.setattr(flow_mod, "run_tests", run)
+    monkeypatch.setattr(flow_mod, "_resolve_gate_e2e_policy_cases", lambda: [])
+    assert f._final_quality_gate()
+    assert len(calls) == 1 and calls[0]["test_cases"] == [CASE_A]
+    assert calls[0]["use_vllm_source"] is True
+    assert smoke_calls
 
 
 def test_gate_loop_exhausted_verdict_blocks(monkeypatch, tmp_path):

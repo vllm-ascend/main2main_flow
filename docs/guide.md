@@ -234,7 +234,7 @@ vllm-ascend 用 `.github/vllm-main-verified.commit`（fallback 到 `docs/source/
 
 ### Step 3 — `process_steps`（核心循环）
 
-这是整个工作流的核心循环，对每个步骤依次执行 AI 适配和 e2e 测试：AI 适配的 pre-CI + critic 循环最多 5 次 attempt（有零进展提前收敛），e2e 失败最多重试 3 轮（`retry_count >= 3` 收敛为 revert + `UpgradeFailed`，且失败 suite 集合无改善时 stop-loss 提前止损）。循环体内部调用 `_ai_analysis` 和 `_run_e2e_test`。
+每一步依次调用 `_ai_analysis` 和 `_run_e2e_test`。AI 适配的 pre-CI 和审核最多尝试 5 次。单步 E2E 最多跑 5 轮，默认连续 3 轮出现相同的失败套件和用例时提前停止修复。
 
 #### Step 3a — `_ai_analysis`
 
@@ -354,9 +354,10 @@ release worktree 缺失（构建失败或 `MAIN2MAIN_RELEASE_GATE=0`）时，`ru
 |---|---|
 | adapter 判定 no-op（无 vllm-ascend 代码改动，`is_noop=true` 且首轮） | 跳过本步 per-step e2e，直接 commit（verified.commit 推进），`current_step++` |
 | 测试通过 | `current_step++`，`retry_count` 重置为 0，进入下一步 |
-| 测试失败，`retry_count < 3` | `retry_count++`，以 fix 模式重新进入 `_ai_analysis` |
-| e2e stop-loss：fix 后失败 suite 集合与上一轮完全相同（未见收敛） | 直接止损 revert，不再消耗剩余重试轮（`flow.py` 的 `_last_e2e_blocking` 检查） |
-| 测试失败，`retry_count >= 3` | revert 损坏的改动，设置 `final_status = UpgradeFailed`，退出循环进入 `generate_final_post` |
+| 测试失败且还有修复机会 | 增加 `retry_count`，以 fix 模式重新进入 `_ai_analysis` |
+| 达到轮数上限、连续失败止损，或修复反复未改变已测试的代码 | 如果剩余失败均为普通测试失败且数量在容忍范围内，保留当前步骤并继续。否则回退本步，按 `UpgradePartial` 处理之前的进度 |
+
+`MAIN2MAIN_GATE_E2E_TOLERATE_FAILURES=N` 同时控制单步和最终主线 E2E，未设置时为 `0`。计数单位是交给测试运行器的套件，可以是文件或指定的 pytest 节点。只有正常报告失败的测试（pytest 退出码 1）可以暂时保留。收集错误、测试运行器异常和静态检查失败不能使用这个额度。`final_status.json` 中的 `step_e2e_tolerated` 按步骤列出待复验的套件，`run_result.md` 保留原始失败记录。
 
 设置 `SKIP_E2E_TEST=true` 时，此方法直接返回 `True`（视为通过）。`_run_e2e_test` 的结果（含 `can_commit`/`ci_result`/逐 suite 摘要）写入 `tests/round-<n>-result.json`。
 
@@ -387,13 +388,15 @@ release-lane 失败的价值：vllm-ascend PR CI 的 mypy/cpu-ut 只跑 main pin
 
 ### Step 3c+ — gate 主 e2e `_run_gate_e2e`（扩展覆盖集 + own-diff 分诊）
 
-在 gate 静态绿之后、release smoke 之前执行。2026-09-15 起这就是 gate 的回归 e2e——**原来的 gate 后扩展阶段已并入，不再单独设步骤**（用户拍板：gate 的 main e2e 换成扩展集范围）。触发时机保持原状：最后一步跳过/失败了 per-step e2e，或 gate 修复改动了树；静态与 smoke 一样按树 sha 记忆化（绿树/已分诊继承的树不重跑）。背景：每步固定集只能证明它包含的用例——2026-09-15 的 run 在 pre_ci 全绿下送出 PR 16575，上游 CI 却在固定集从未触及的腿上失败（dflash/dspark release lane、PCP spec decode）。
+静态检查通过后、release smoke 之前，如果最后一步未通过完整 E2E、门禁修复改变了运行时代码，或有任何步骤暂时保留了失败套件，就执行主线 E2E。所有暂时保留的套件都会去重后加入扩展集，即使后续步骤已经通过。若最后一步未通过 E2E，还会补跑单步固定集，以发现缩小范围重试时可能遗漏的回归。
+
+本地门禁将当前检出的 vLLM 源码放在测试子进程的 `PYTHONPATH` 最前面，并在运行前核对模块路径。这样回退步骤后，测试就不会继续加载上一步留在 `site-packages` 中的新版 vLLM。发布版验证仍使用单独的 release 工作树。
 
 **用例源**（`extended_e2e.py`，默认 `MAIN2MAIN_EXTENDED_MODE=fixed`）：`test_policy.json` 的 **`extended_e2e` 固定键**——32 例（2026-10-18 六次修订：19 单卡 + 9 双卡 + 4 四卡；2026-09-16 四次修订曾从 55 例裁到 36 例），**按最近 CI 失败面配权**（依据 vllm-report `pr_ci_results/2026-09-15-failure-analysis.json`，窗口 09-08→09-15 共 15 类）：extract_hidden_states（3 个 PR 复现，含 release lane MRV2 不支持类）、gumbel_sample、mamba copy-funcs、Kimi-K3 DSpark drafter、DSparkSpeculator draft_watermarker、PCP NPU-op 崩溃族（per-step 已有节点）各收其对应 e2e 文件，原失败加权锚点保留（extract_hidden_states、gumbel、mamba、CP deepseek_v4；Kimi-K3/DSpark 已于 2026-09-20 移入 blocklist），2026-10-18 再补上游 PR CI 失败面：dspark/dflash/guided decoding；2/4 卡覆盖 13 条，**结构性排除全部 `_310p` 套件**（a3-16 池绝对跑不了 310P 硬件路径，两种模式下运行时都剔除，override 也不例外）。裁掉的 19 例是高耗时且无近期失败史的面（两条普通 data_parallel、gemma4、qwen3moe_lora、双卡 qwen3_moe_eplb、llama32/reranker lora、draft_parallel/ngram/suffix、batch_invariant_tp4、profiling_chunk、minicpm、minimax sparse_attn 单卡、xlite、multistream_overlap、npu_ipc_weight_transfer、graphex_norm_quant_fusion、completion_with_prompt_embeds）——被裁面仍有代表：DP 由 spec_decode_data_parallel 守、EPLB 由四卡 mrv2_eplb + 30s eplb_map 守、minimax 由四卡 m3 守。pipeline_parallel（524s、无近期失败史）此前已被裁出——PP 拓扑由上游 PR CI 覆盖。实测墙钟：旧 28 例有效集在 2026-10-17 gate run（38996027002）为 2474s；新 32 例中 27 个保留用例用该 run 实测 suite 时长、SP 功能性节点实测 312s、4 个新锚点暂用上游 estimated_times（1020/600/600/690），14 卡滚动调度模拟 1117s（16 卡 1101s），钉 1800s 上限，首跑后按 elapsed_s 回填。2026-10-18 同轮删掉 6 个树上已消失的幻影条目（policy 计数=有效计数），并修 `_load_estimated_times` 只读 `test_config.yaml` 的 bug——上游已把表拆到 `estimated_times.yaml`，此前所有 suite 都退化成 600s 默认、调度失明。离线筛选用例，运行时有四个护栏兜住列表过期：allowlist 已覆盖（策略漂移，那些每步都跑）、上游 `skip_tests` 新收入、`_310p` 套件、树上已消失（2026-09-13 幻影文件教训），命中即剔除并记录。`MAIN2MAIN_EXTENDED_MODE=full` 切换为全集解析器（数小时），`MAIN2MAIN_EXTENDED_TEST_CASES` 整体覆盖两种来源（护栏仍生效）。排序（两种模式相同）：测试文件 import 的 `vllm_ascend.*`/`tests.*` 模块与适配 diff 相交的为 tier1 先跑，其余随后，两层内部按预估时长升序；但 gate 不传 `preserve_order`，滚动调度器按 LPT（卡数多→估时长）重排，避免四卡大用例排在单卡之后拉长墙钟。注意 `main2main_tests.json` 不是来源：它是定时回归子集（18 条）且全部 ⊆ 固定集。
 
-**失败分诊**（release smoke 同款哲学，应用于全集）：首轮失败后**只重跑失败的 suite**（delta，同树一次，吸收 flake，不动 adapter）；仍失败则按 traceback 文件 ∩ 累计 adaptation diff 分诊——交集为空 → **upstream-inherited**（#16382 形态），写 `quality_gate/gate_e2e_inherited.json` 留证、**不阻塞**、不烧 adapter；交集非空或无法提取文件（保守 own）→ **own-diff**，进 adapter-fix 轮（`MAIN2MAIN_EXTENDED_FIX_ROUNDS`，默认 3），每轮只重跑失败 suite，预算含墙钟兜底（`MAIN2MAIN_EXTENDED_MAX_MIN`，默认 360）+ 失败集合与上轮相同即 stop-loss。pytest exit 4（collection error）的 suite 永久移出修复轮（adapter 修不了 import 层损坏），当只剩它们时分诊结论决定是否阻塞。修复使树 sha 变化时先重跑 gate 静态（静态失败 → 1 轮 adapter → 仍败则以 static_failed 结束、保留修复）。
+**失败分诊**先在同一份代码上重跑一次普通失败套件。若回溯中的文件都在本次改动之外，记录为 `inherited` 并写入 `quality_gate/gate_e2e_inherited.json`。其余失败进入 adapter 修复，默认最多 3 轮（`MAIN2MAIN_EXTENDED_FIX_ROUNDS`），总预算默认 360 分钟（`MAIN2MAIN_EXTENDED_MAX_MIN`）。失败集合不变时提前止损。修复改变代码后，先复查静态检查，再复验失败套件和各步骤暂时保留的套件。
 
-**与旧扩展阶段的关键差异**：本 e2e 在 gate **内部**——own-diff 预算耗尽即 **gate 失败、不 push**（上游 CI 裁决的是继承风险，不是已证明的 own 回归）；继承风险照常 push 留给上游 PR CI + pr_ci_watch。修复不单独 commit（与 gate 其他修复一致留在工作树），gate 成功路径统一重新生成 `gate_final_patch`。证据：`quality_gate/gate_e2e_result.json`（status/mode/rounds/fix_actions/statics/budgets/dropped_*/final/inherited_files）+ `final_summary.md` 与 PR body 的 "Gate e2e" 段。`MAIN2MAIN_EXTENDED_E2E=0` 退回**旧版 23 例回归 e2e**（`_run_e2e_test_for_final_gate`：同树 flake 重试 + 确定性失败 revert）。
+**最终判定**使用同一个上限 N，合并计算复验后仍失败的套件和新增失败套件。普通失败数在 1 到 N 之间时，门禁记录 `tolerated`，在 `quality_gate/gate_e2e_result.json` 和 PR 描述中列出失败项。超限、导入错误、待复验结果缺失或修复后未完成复验都阻止创建 PR。`inherited` 只表示失败归因，本身不豁免失败。release smoke 独立判定。`MAIN2MAIN_EXTENDED_E2E=0` 启用旧版回归流程，最终回归仍要求通过。
 
 ### Step 4 — `generate_final_post`
 

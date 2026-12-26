@@ -9,9 +9,14 @@ drives that whole loop:
 - detect the commit gap, plan it into bite-sized steps (commit impact routed
   via the vllm-report knowledge base over MCP)
 - for every step, run an `opencode` AI agent to adapt the code (pre-CI +
-  critic loop, up to 5 attempts), then real NPU e2e tests on a pinned
-  ≤3-round schedule (failure retries up to 3, plus a stop-loss when a fix
-  round leaves the blocking set unchanged); no-op steps skip e2e
+  critic loop, up to 5 attempts), then real NPU e2e tests for up to 5
+  rounds. Three identical failing rounds stop retries by default. No-op
+  steps skip e2e
+- `MAIN2MAIN_GATE_E2E_TOLERATE_FAILURES=N` (default `0`) lets a step
+  continue after retries with up to N ordinary failing suites. The final
+  gate rechecks them alongside its usual tests and applies one shared
+  limit to the remaining failures. Collection errors, runner failures
+  and release smoke failures cannot use this allowance
 - a push-time quality gate runs format + mypy + CPU-UT on the final diff —
   by default the ONLY place mypy/CPU-UT execute, since per-step attempts
   deferred them (they cost ~10 min per attempt); fix rounds are reduced to
