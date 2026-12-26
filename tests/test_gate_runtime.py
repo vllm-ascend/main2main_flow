@@ -18,6 +18,12 @@ def checkout(tmp_path, monkeypatch):
         (root / "vllm").mkdir(parents=True)
         (root / "vllm/__init__.py").touch()
     (source / "vllm/example_connector.py").touch()
+    # Run 51880470548: upstream's regular tools package hides Ascend's
+    # namespace package even if Ascend comes first on sys.path.
+    (source / "tools").mkdir()
+    (source / "tools/__init__.py").touch()
+    (ascend / "tools").mkdir()
+    (ascend / "tools/send_mm_request.py").touch()
     (installed / "vllm/connector.py").touch()
     (installed / "inherited_dependency.py").touch()
     monkeypatch.setenv("PYTHONPATH", str(installed))
@@ -36,6 +42,7 @@ def test_local_gate_prefers_verified_checkout(checkout, scheduler):
     (checkout["ascend_path"] / "test_connector.py").write_text(
         "import inherited_dependency\n"
         "import vllm.example_connector\n"
+        "import tools.send_mm_request\n"
         "def test_connector(): pass\n"
     )
     result = rt.run_tests(**checkout, use_vllm_source=True, scheduler=scheduler)

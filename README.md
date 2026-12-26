@@ -13,7 +13,11 @@ drives that whole loop:
   rounds. Three identical failing rounds stop retries by default. No-op
   steps skip e2e
 - `MAIN2MAIN_GATE_E2E_TOLERATE_FAILURES=N` (default `0`) lets a step
-  continue after retries with up to N ordinary failing suites. The final
+  continue with up to N ordinary failing suites. On local runs, the first
+  eligible failure gets a targeted check on the original pair of commits
+  (`MAIN2MAIN_E2E_BASELINE=0` disables this extra test). Matching failures
+  on the baseline, in a deferred step or on consecutive attempts can
+  stop repairs early when the test and traceback sources are unchanged. The final
   gate rechecks them alongside its usual tests and applies one shared
   limit to the remaining failures. Collection errors, runner failures
   and release smoke failures cannot use this allowance
@@ -105,6 +109,7 @@ kickoff --vllm-path ... --vllm-ascend-path ...
 | `GITHUB_REPO` | PR target, `owner/name` | — |
 | `PR_LABELS` | labels for the created PR | `main2main` |
 | `MAIN2MAIN_MODEL` | opencode model (per-role: `_ADAPT`/`_FIX`/`_REVIEW`) | `deepseek/deepseek-flash` |
+| `MAIN2MAIN_REASONING_EFFORT` | At startup, select the highest recognized reasoning level advertised by each OpenCode model. Set `default` to keep provider settings or request a level such as `low`. An explicit `#variant` takes precedence. Missing or incompatible metadata leaves provider settings unchanged. | `max` |
 | `MAIN2MAIN_TIMEOUT_MIN` / `MAIN2MAIN_STALE_SEC` | opencode total / idle timeouts | `30` / `300` |
 | `MAIN2MAIN_LINE_BUDGET` / `MAIN2MAIN_COMMIT_BUDGET` | step-splitting caps (effective lines / commits per step) | `2000` / `35` |
 | `MAIN2MAIN_TEST_CASES` | extra e2e cases merged into the policy allowlist (space-separated) | — |

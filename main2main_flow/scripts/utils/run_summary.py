@@ -401,6 +401,8 @@ def _render_step_details(view: dict[str, Any]) -> list[str]:
         lines += ["**Failed suites deferred to the final gate**", ""]
         lines.extend(f"- `{name}`" for name in view["tolerated"])
         lines.append("")
+        if view.get("defer_reason"):
+            lines += [f"**Reason for deferral** — {view['defer_reason']}", ""]
 
     lines.append(f"**core changes**{_upstream_source(view['summary'])}")
     lines.append("")
@@ -440,8 +442,10 @@ def render_run_summary(state: Any, pr_url: str = "",
     # The last round stays red even when the step can proceed. The final
     # gate has its own verdict, so never infer a pass from the step count.
     tolerated = status.get("step_e2e_tolerated", getattr(state, "step_e2e_tolerated", {}))
+    reasons = status.get("step_e2e_defer_reasons", getattr(state, "step_e2e_defer_reasons", {}))
     for view in views[:done]:
         view["tolerated"] = tolerated.get(view["id"], [])
+        view["defer_reason"] = reasons.get(view["id"])
     done_commits = sum(v["commits"] for v in views[:done])
     total_commits = plan.get("total_commits") or sum(v["commits"] for v in views)
     reached = (status.get("reached_commit") or "")[:8] or "—"

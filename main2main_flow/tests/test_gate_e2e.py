@@ -379,6 +379,22 @@ def test_tolerance_accepts_single_red_suite(monkeypatch, tmp_path):
     assert _read_result(tmp_path)["status"] == "tolerated"
 
 
+def test_baseline_failure_still_requires_final_and_flake_retry(monkeypatch, tmp_path):
+    f = _gate_e2e_flow(monkeypatch, tmp_path, cases=[CASE_A], diff_files=OWN_FILE)
+    f.state.step_e2e_tolerated = {"step-1": [CASE_A]}
+    monkeypatch.setattr(flow_mod, "_resolve_test_cases", lambda: [CASE_A])
+    monkeypatch.setenv("MAIN2MAIN_GATE_E2E_TOLERATE_FAILURES", "1")
+    f._e2e_history = SimpleNamespace(matches_baseline=lambda suites, failed: failed == [CASE_A])
+    calls = _script_run_tests(monkeypatch, f, [_rt_result(dict([_suite(CASE_A)]))])
+    payloads = _capture_adapter(monkeypatch, f)
+    _triage(monkeypatch, f, [OWN_FILE])
+    out = f._run_gate_e2e(tmp_path / "quality_gate")
+    assert [call["test_cases"] for call in calls] == [[CASE_A], [CASE_A]]
+    assert not payloads
+    assert out["status"] == "tolerated"
+    assert out["baseline_matches"] == out["tolerated_failing"] == [CASE_A]
+
+
 def test_tolerance_limit_counts_suites(monkeypatch, tmp_path):
     # The limit is a COUNT, and it counts suites: two red suites need N>=2.
     f = _gate_e2e_flow(monkeypatch, tmp_path, diff_files=f"{OWN_FILE}\n")

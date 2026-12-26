@@ -47,9 +47,11 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from collections.abc import Callable
+from contextlib import nullcontext
 from pathlib import Path
 
 from main2main_flow.scripts.utils.utils import ts_print
@@ -1684,13 +1686,25 @@ def _run_one_test(cmd: list[str], log_path: Path, summary_path: Path,
 # main entry point
 # =============================================================================
 
-def _use_vllm_checkout(vllm_path: Path, ascend_path: Path, env: dict[str, str]) -> None:
+def _use_vllm_checkout(vllm_path: Path, ascend_path: Path, env: dict[str, str],
+                       import_dir: Path) -> None:
     """Keep the local gate on the verified source tree after a step rollback."""
     # setup_env installs a copy. Checking out the previous commit leaves the
     # failed step's copy in site-packages (run 51818474811).
     root = vllm_path.resolve()
+    # Expose only vllm/. Upstream's regular tools package would otherwise
+    # hide Ascend's namespace tools.send_mm_request (run 51880470548).
+    package = import_dir / "vllm"
+    try:
+        if os.name == "nt":
+            import _winapi
+            _winapi.CreateJunction(str(root / "vllm"), str(package))
+        else:
+            package.symlink_to(root / "vllm", target_is_directory=True)
+    except OSError as exc:
+        raise RunTestsError(f"Cannot isolate the vLLM checkout: {exc}") from exc
     existing = env.get("PYTHONPATH")
-    env["PYTHONPATH"] = str(root) + (os.pathsep + existing if existing else "")
+    env["PYTHONPATH"] = str(import_dir) + (os.pathsep + existing if existing else "")
 
     # Resolve as pytest will, including the working directory. Avoid importing
     # torch or initializing the accelerator in this preflight.
@@ -1951,90 +1965,92 @@ def run_tests(
         return {"can_commit": True}
 
     # ---- step 7.5: collect-only preflight (local only) ----
-    if use_vllm_source and not remote_host and not mock:
-        _use_vllm_checkout(vllm_path, ascend_path, env)
-    if not remote_host and not skip_setup:
-        _collect_only_check(ascend_path, test_files, env)
+    local_source = use_vllm_source and not remote_host and not mock
+    with (tempfile.TemporaryDirectory(prefix="m2m-vllm-") if local_source else nullcontext()) as import_dir:
+        if import_dir:
+            _use_vllm_checkout(vllm_path, ascend_path, env, Path(import_dir))
+        if not remote_host and not skip_setup:
+            _collect_only_check(ascend_path, test_files, env)
 
-    # ---- step 8: execute ----
-    t0 = time.monotonic()
-    all_results: list[dict] = []
-    rounds_info: list[dict] = []
-    launches_info: list[dict] = []
-    peak_cards = 0
+        # ---- step 8: execute ----
+        t0 = time.monotonic()
+        all_results: list[dict] = []
+        rounds_info: list[dict] = []
+        launches_info: list[dict] = []
+        peak_cards = 0
 
-    if use_rolling:
-        def _launch(test: str, devices: list[int]) -> dict:
-            slug = test.replace("/", "__").replace(".py", "").replace("::", "--")
-            lp = ci_dir / f"round-{round_number}-{slug}.log"
-            sp = ci_dir / f"round-{round_number}-{slug}-summary.json"
-            dev_str = ",".join(map(str, devices))
-            cmd = _build_test_cmd(test, dev_str, ascend_path=ascend_path,
-                                  remote_host=remote_host,
-                                  remote_container=remote_container,
-                                  remote_ascend=remote_ascend,
-                                  mock=mock, mock_scale=mock_scale, s_env=env)
-            return _run_one_test(cmd, lp, sp, test, dev_str, ci_log_summary,
-                                 ascend_path, step_id, round_number, env.copy(),
-                                 is_remote=bool(remote_host), is_mock=mock,
-                                 timeout_s=(test_timeouts.get(test)
-                                            if test_timeouts else None))
+        if use_rolling:
+            def _launch(test: str, devices: list[int]) -> dict:
+                slug = test.replace("/", "__").replace(".py", "").replace("::", "--")
+                lp = ci_dir / f"round-{round_number}-{slug}.log"
+                sp = ci_dir / f"round-{round_number}-{slug}-summary.json"
+                dev_str = ",".join(map(str, devices))
+                cmd = _build_test_cmd(test, dev_str, ascend_path=ascend_path,
+                                      remote_host=remote_host,
+                                      remote_container=remote_container,
+                                      remote_ascend=remote_ascend,
+                                      mock=mock, mock_scale=mock_scale, s_env=env)
+                return _run_one_test(cmd, lp, sp, test, dev_str, ci_log_summary,
+                                     ascend_path, step_id, round_number, env.copy(),
+                                     is_remote=bool(remote_host), is_mock=mock,
+                                     timeout_s=(test_timeouts.get(test)
+                                                if test_timeouts else None))
 
-        all_results, launches_info, peak_cards = _execute_rolling(
-            test_files, capacity=capacity, pool=usable_pool,
-            est_times=est_times, overriders=overriders,
-            pair_aligned=pair_aligned, preserve_order=preserve_order,
-            launch=_launch)
-    else:
-        for round_idx, rnd in enumerate(device_rounds, start=1):
-            round_t0 = time.monotonic()
-            ts_print(f"\n== Round {round_idx}/{len(rounds)}: {len(rnd)} test(s) ==", flush=True)
+            all_results, launches_info, peak_cards = _execute_rolling(
+                test_files, capacity=capacity, pool=usable_pool,
+                est_times=est_times, overriders=overriders,
+                pair_aligned=pair_aligned, preserve_order=preserve_order,
+                launch=_launch)
+        else:
+            for round_idx, rnd in enumerate(device_rounds, start=1):
+                round_t0 = time.monotonic()
+                ts_print(f"\n== Round {round_idx}/{len(rounds)}: {len(rnd)} test(s) ==", flush=True)
 
-            with concurrent.futures.ThreadPoolExecutor(max_workers=len(rnd)) as executor:
-                futs = {}
-                for test, devices in rnd:
-                    slug = test.replace("/", "__").replace(".py", "").replace("::", "--")
-                    lp = ci_dir / f"round-{round_number}-{slug}.log"
-                    sp = ci_dir / f"round-{round_number}-{slug}-summary.json"
-                    cmd = _build_test_cmd(test, devices, ascend_path=ascend_path,
-                                          remote_host=remote_host, remote_container=remote_container,
-                                          remote_ascend=remote_ascend,
-                                          mock=mock, mock_scale=mock_scale, s_env=env)
-                    fut = executor.submit(_run_one_test, cmd, lp, sp, test, devices,
-                                          ci_log_summary, ascend_path,
-                                          step_id, round_number, env.copy(),
-                                          is_remote=bool(remote_host), is_mock=mock,
-                                          timeout_s=test_timeouts.get(test) if test_timeouts else None)
-                    futs[fut] = test
-                    ts_print(f"  [{test}] started ({_test_cards(test)} card(s))", flush=True)
+                with concurrent.futures.ThreadPoolExecutor(max_workers=len(rnd)) as executor:
+                    futs = {}
+                    for test, devices in rnd:
+                        slug = test.replace("/", "__").replace(".py", "").replace("::", "--")
+                        lp = ci_dir / f"round-{round_number}-{slug}.log"
+                        sp = ci_dir / f"round-{round_number}-{slug}-summary.json"
+                        cmd = _build_test_cmd(test, devices, ascend_path=ascend_path,
+                                              remote_host=remote_host, remote_container=remote_container,
+                                              remote_ascend=remote_ascend,
+                                              mock=mock, mock_scale=mock_scale, s_env=env)
+                        fut = executor.submit(_run_one_test, cmd, lp, sp, test, devices,
+                                              ci_log_summary, ascend_path,
+                                              step_id, round_number, env.copy(),
+                                              is_remote=bool(remote_host), is_mock=mock,
+                                              timeout_s=test_timeouts.get(test) if test_timeouts else None)
+                        futs[fut] = test
+                        ts_print(f"  [{test}] started ({_test_cards(test)} card(s))", flush=True)
 
-                round_results = []
-                printed_failure = False
-                for fut in concurrent.futures.as_completed(futs):
-                    r = fut.result()
-                    round_results.append(r)
-                    ts_print(f"  [{futs[fut]}] done: exit={r['run_suite_exit_code']}, "
-                          f"result={r['ci_result']}, bugs={r['code_bugs_count']}, "
-                          f"flakes={r['env_flakes_count']}", flush=True)
-                    if not printed_failure and r['run_suite_exit_code'] != 0:
-                        printed_failure = True
-                        log_path = Path(r['log_path'])
-                        if log_path.exists():
-                            log_content = _read_text_capped(log_path)
-                            tail = "\n".join(log_content.splitlines()[-40:])
-                            ts_print(f"  [FAILED] log tail ({r['test']}):\n{tail}", flush=True)
+                    round_results = []
+                    printed_failure = False
+                    for fut in concurrent.futures.as_completed(futs):
+                        r = fut.result()
+                        round_results.append(r)
+                        ts_print(f"  [{futs[fut]}] done: exit={r['run_suite_exit_code']}, "
+                              f"result={r['ci_result']}, bugs={r['code_bugs_count']}, "
+                              f"flakes={r['env_flakes_count']}", flush=True)
+                        if not printed_failure and r['run_suite_exit_code'] != 0:
+                            printed_failure = True
+                            log_path = Path(r['log_path'])
+                            if log_path.exists():
+                                log_content = _read_text_capped(log_path)
+                                tail = "\n".join(log_content.splitlines()[-40:])
+                                ts_print(f"  [FAILED] log tail ({r['test']}):\n{tail}", flush=True)
 
-            round_elapsed = time.monotonic() - round_t0
-            all_results.extend(round_results)
-            rounds_info.append({"round": round_idx, "tests": [r["test"] for r in round_results],
-                                "cards_used": sum(_test_cards(t) for t, _ in rnd),
-                                "total_cards": capacity, "elapsed_s": round(round_elapsed, 1)})
-            ts_print(f"  Round {round_idx} elapsed: {round_elapsed:.1f}s", flush=True)
+                round_elapsed = time.monotonic() - round_t0
+                all_results.extend(round_results)
+                rounds_info.append({"round": round_idx, "tests": [r["test"] for r in round_results],
+                                    "cards_used": sum(_test_cards(t) for t, _ in rnd),
+                                    "total_cards": capacity, "elapsed_s": round(round_elapsed, 1)})
+                ts_print(f"  Round {round_idx} elapsed: {round_elapsed:.1f}s", flush=True)
 
-            if remote_host:
-                remote_ci = f"{remote_log_dir}/{step_id}/tests"
-                ts_print(f"  Pulling remote logs: {remote_host}:{remote_ci} -> {ci_dir}", flush=True)
-                _sync_remote_dir(remote_host, remote_ci, ci_dir)
+                if remote_host:
+                    remote_ci = f"{remote_log_dir}/{step_id}/tests"
+                    ts_print(f"  Pulling remote logs: {remote_host}:{remote_ci} -> {ci_dir}", flush=True)
+                    _sync_remote_dir(remote_host, remote_ci, ci_dir)
 
     total_elapsed = time.monotonic() - t0
     if use_rolling:

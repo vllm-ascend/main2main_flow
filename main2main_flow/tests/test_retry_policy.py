@@ -144,6 +144,38 @@ def test_step_tolerance_rejects_non_test_errors_and_overflow(monkeypatch, tmp_pa
     assert not f.state.step_e2e_tolerated
 
 
+def test_repeated_failure_saves_fix_rounds_but_owes_final_gate(monkeypatch, tmp_path):
+    f, calls = _step_with_failures(monkeypatch, tmp_path, {"a.py": ("failed", 1)})
+    f.state.steps.append({"id": "step-2", "end_commit": "ccc"})
+    f.state.total_steps = 2
+    # A full step sweep and a narrow retry can use different selectors.
+    (tmp_path / "a.py").write_text("def test_a(): pass")
+    (tmp_path / "vllm_ascend").mkdir()
+    (tmp_path / "vllm_ascend/x.py").write_text("def x(): pass")
+    log = tmp_path / "e2e.log"
+    log.write_text('File "/tmp/vllm_ascend/x.py", line 1, in x')
+    summary = tmp_path / "e2e.json"
+    cases = ["a.py::test_a"]
+    summary.write_text(json.dumps({"failed_test_cases": cases, "code_bugs": [
+        {"error_type": "ValueError", "error_message": "bad index", "failed_test_cases": cases}]}))
+
+    def red(step, selectors):
+        calls.append((step, selectors))
+        test = selectors[0]
+        return {"ci_result": "failed", "can_commit": False, "suite_results": {
+            test: {"test": test, "ci_result": "failed", "run_suite_exit_code": 1,
+                   "log_path": str(log), "summary_path": str(summary)}}}
+
+    monkeypatch.setattr(f, "_run_e2e_cases", red)
+    monkeypatch.delenv("MAIN2MAIN_RUN_TESTS_REMOTE", raising=False)
+    f.process_steps()
+    assert calls == [("step-1", ["a.py", "b.py"]), ("step-1", cases),
+                     ("step-2", ["a.py", "b.py"])]
+    assert f.state.current_step == 2 and not f.state.last_step_e2e_passed
+    assert set(f.state.step_e2e_tolerated) == {"step-1", "step-2"}
+    assert f._gate_step_cases(full=True) == (["a.py", "b.py"], {"a.py"})
+
+
 def _e2e_with_blockings(f, blockings):
     """Fake _run_e2e_test that records the blocking suite set per round."""
     calls: list[int] = []

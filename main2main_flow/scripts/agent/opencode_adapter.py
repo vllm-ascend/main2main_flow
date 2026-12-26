@@ -22,6 +22,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
+from main2main_flow.scripts.agent.reasoning import model_args
 from main2main_flow.scripts.agent.toolguard import guard_env
 from main2main_flow.scripts.utils import ci_config_guard as ci_guard
 from main2main_flow.scripts.utils.utils import ts_print
@@ -102,11 +103,7 @@ _ERROR_INLINE_TOTAL_LIMIT = 60000
 _MAX_ARGV_PROMPT_CHARS = 100_000
 _ERROR_INLINE_HEAD_FRAC = 0.6
 
-# Per-role model overrides.  The analysis/fix roles do mechanical routing
-# (read diff, map symbols, edit) where deep per-call reasoning is not
-# needed — a non-thinking model (reasoning:false) cuts the adapter phase
-# from 30+ min to minutes.  The review role keeps the thinking model (its
-# adversarial judgment benefits from deep reasoning).
+# Each role can select a model with its own available reasoning levels.
 _ROLE_MODEL_ENVS = {
     "adapter": "MAIN2MAIN_MODEL_ADAPT",
     "adapter-fix": "MAIN2MAIN_MODEL_FIX",
@@ -117,6 +114,30 @@ _ROLE_MODEL_ENVS = {
 def _resolve_role_model(role: str) -> str | None:
     env = _ROLE_MODEL_ENVS.get(role)
     return os.environ.get(env) if env else None
+
+
+def _run_help() -> str:
+    r = subprocess.run(["opencode", "run", "--help"], capture_output=True,
+                       encoding="utf-8", errors="replace", timeout=30)
+    return r.stdout + (r.stderr or "")
+
+
+def prepare_reasoning() -> None:
+    """Inspect the models after the workflow has installed its project config."""
+    if os.getenv("SKIP_AI_ANALYSIS", "").lower() == "true":
+        return
+    try:
+        help_text = _run_help()
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        ts_print(f"[init] OpenCode help unavailable ({type(exc).__name__}), retrying at launch")
+        return
+    models = {_DEFAULT_MODEL}
+    for name in (*_ROLE_MODEL_ENVS.values(), "MAIN2MAIN_MODEL_REVIEW"):
+        if override := os.getenv(name):
+            models.add(override)
+    for model in sorted(models):
+        model_args(model, help_text)
+
 
 # Verify opencode is available at import time
 if not shutil.which("opencode"):
@@ -533,9 +554,8 @@ def _run_once(
     # opencode >=2.x uses --auto, older versions use --dangerously-skip-permissions
     auto_flag = "--dangerously-skip-permissions"
     try:
-        r = subprocess.run(["opencode", "run", "--help"], capture_output=True,
-                           text=True, timeout=30)
-        if "--auto" in (r.stdout + r.stderr):
+        help_text = _run_help()
+        if "--auto" in help_text:
             auto_flag = "--auto"
     except (OSError, subprocess.TimeoutExpired) as e:
         raise RuntimeError(
@@ -545,7 +565,7 @@ def _run_once(
     cmd = [
         "opencode", "run",
         "--format", "json",
-        "--model", model or _DEFAULT_MODEL,
+        *model_args(model or _DEFAULT_MODEL, help_text),
         auto_flag,
     ]
     if session_id:

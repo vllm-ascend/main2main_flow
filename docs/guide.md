@@ -118,6 +118,7 @@ SKIP_AI_ANALYSIS=true kickoff \
 | `PR_LABELS` | PR 标签，逗号分隔（默认 `main2main`） | `main2main` |
 | `PR_DRAFT` | 是否创建 draft PR（默认 `false`，正常创建 open PR；设 `true` 可切回 draft） | `false` |
 | `MAIN2MAIN_MODEL` | opencode 模型。按角色覆盖：`MAIN2MAIN_MODEL_ADAPT`、`MAIN2MAIN_MODEL_FIX`、`MAIN2MAIN_MODEL_REVIEW` | `deepseek/deepseek-flash` |
+| `MAIN2MAIN_REASONING_EFFORT` | 启动时查询各模型支持的推理档位，默认选可识别的最高档。可设为 `default` 保留模型默认值，或指定 `low` 等档位。模型名中显式指定的 `#variant` 优先。查询失败或无匹配档位时沿用模型默认值。 | `max` |
 | `MAIN2MAIN_TIMEOUT_MIN` | opencode 总超时分钟（默认 30） | `30` |
 | `MAIN2MAIN_STALE_SEC` | opencode 输出静默超时秒（默认 300） | `300` |
 | `MAIN2MAIN_WORKSPACE` | workspace 根目录（默认 `<repo>/workspace`） | `<repo>/workspace` |
@@ -354,10 +355,15 @@ release worktree 缺失（构建失败或 `MAIN2MAIN_RELEASE_GATE=0`）时，`ru
 |---|---|
 | adapter 判定 no-op（无 vllm-ascend 代码改动，`is_noop=true` 且首轮） | 跳过本步 per-step e2e，直接 commit（verified.commit 推进），`current_step++` |
 | 测试通过 | `current_step++`，`retry_count` 重置为 0，进入下一步 |
+| 全部失败均在容忍额度内且已确认重复 | 停止该步的 AI 修复，将失败套件交给最终门禁复验 |
 | 测试失败且还有修复机会 | 增加 `retry_count`，以 fix 模式重新进入 `_ai_analysis` |
 | 达到轮数上限、连续失败止损，或修复反复未改变已测试的代码 | 如果剩余失败均为普通测试失败且数量在容忍范围内，保留当前步骤并继续。否则回退本步，按 `UpgradePartial` 处理之前的进度 |
 
 `MAIN2MAIN_GATE_E2E_TOLERATE_FAILURES=N` 同时控制单步和最终主线 E2E，未设置时为 `0`。计数单位是交给测试运行器的套件，可以是文件或指定的 pytest 节点。只有正常报告失败的测试（pytest 退出码 1）可以暂时保留。收集错误、测试运行器异常和静态检查失败不能使用这个额度。`final_status.json` 中的 `step_e2e_tolerated` 按步骤列出待复验的套件，`run_result.md` 保留原始失败记录。
+
+**本地 E2E 基线与重复失败**。开启容忍后，首次出现可比对的失败时，流程为升级前的 vLLM 和完成基线 rebase 后的 vllm-ascend HEAD 分别创建临时 Git 工作树，只复测失败套件。复测复用当前运行环境，不切换主工作树，不重新安装依赖。设置 `MAIN2MAIN_E2E_BASELINE=0` 可关闭额外的基线测试。基线不可用或复测缺少结果时，不能据此认定为历史失败。
+
+每个有源码改动的步骤仍执行首轮测试。仅当失败节点、异常信息、项目调用栈、设备错误码与故障算子、测试文件及栈中源码均匹配时，才能依据基线、之前已暂缓的步骤或本步骤连续两轮的记录提前结束修复。远程模式不使用此优化。原始基线日志位于 `workspace/base_e2e/tests/`，比对结果和提前停止原因写入 `workspace/base_e2e/comparisons.jsonl`。最终门禁仍执行暂缓套件及正常的同树失败重试。与基线相同的剩余失败仍占用公共容忍额度。
 
 设置 `SKIP_E2E_TEST=true` 时，此方法直接返回 `True`（视为通过）。`_run_e2e_test` 的结果（含 `can_commit`/`ci_result`/逐 suite 摘要）写入 `tests/round-<n>-result.json`。
 
@@ -390,7 +396,7 @@ release-lane 失败的价值：vllm-ascend PR CI 的 mypy/cpu-ut 只跑 main pin
 
 静态检查通过后、release smoke 之前，如果最后一步未通过完整 E2E、门禁修复改变了运行时代码，或有任何步骤暂时保留了失败套件，就执行主线 E2E。所有暂时保留的套件都会去重后加入扩展集，即使后续步骤已经通过。若最后一步未通过 E2E，还会补跑单步固定集，以发现缩小范围重试时可能遗漏的回归。
 
-本地门禁将当前检出的 vLLM 源码放在测试子进程的 `PYTHONPATH` 最前面，并在运行前核对模块路径。这样回退步骤后，测试就不会继续加载上一步留在 `site-packages` 中的新版 vLLM。发布版验证仍使用单独的 release 工作树。
+本地门禁在测试子进程的 `PYTHONPATH` 首位放置临时目录，只链接当前检出的 `vllm/` 包，并在运行前核对模块路径。这样回退后不会加载上一步留在 `site-packages` 中的新版 vLLM，也能避免上游的 `tools` 包遮蔽 vllm-ascend 的 `tools.send_mm_request`。发布版验证仍使用单独的 release 工作树。
 
 **用例源**（`extended_e2e.py`，默认 `MAIN2MAIN_EXTENDED_MODE=fixed`）：`test_policy.json` 的 **`extended_e2e` 固定键**——32 例（2026-10-18 六次修订：19 单卡 + 9 双卡 + 4 四卡；2026-09-16 四次修订曾从 55 例裁到 36 例），**按最近 CI 失败面配权**（依据 vllm-report `pr_ci_results/2026-09-15-failure-analysis.json`，窗口 09-08→09-15 共 15 类）：extract_hidden_states（3 个 PR 复现，含 release lane MRV2 不支持类）、gumbel_sample、mamba copy-funcs、Kimi-K3 DSpark drafter、DSparkSpeculator draft_watermarker、PCP NPU-op 崩溃族（per-step 已有节点）各收其对应 e2e 文件，原失败加权锚点保留（extract_hidden_states、gumbel、mamba、CP deepseek_v4；Kimi-K3/DSpark 已于 2026-09-20 移入 blocklist），2026-10-18 再补上游 PR CI 失败面：dspark/dflash/guided decoding；2/4 卡覆盖 13 条，**结构性排除全部 `_310p` 套件**（a3-16 池绝对跑不了 310P 硬件路径，两种模式下运行时都剔除，override 也不例外）。裁掉的 19 例是高耗时且无近期失败史的面（两条普通 data_parallel、gemma4、qwen3moe_lora、双卡 qwen3_moe_eplb、llama32/reranker lora、draft_parallel/ngram/suffix、batch_invariant_tp4、profiling_chunk、minicpm、minimax sparse_attn 单卡、xlite、multistream_overlap、npu_ipc_weight_transfer、graphex_norm_quant_fusion、completion_with_prompt_embeds）——被裁面仍有代表：DP 由 spec_decode_data_parallel 守、EPLB 由四卡 mrv2_eplb + 30s eplb_map 守、minimax 由四卡 m3 守。pipeline_parallel（524s、无近期失败史）此前已被裁出——PP 拓扑由上游 PR CI 覆盖。实测墙钟：旧 28 例有效集在 2026-10-17 gate run（38996027002）为 2474s；新 32 例中 27 个保留用例用该 run 实测 suite 时长、SP 功能性节点实测 312s、4 个新锚点暂用上游 estimated_times（1020/600/600/690），14 卡滚动调度模拟 1117s（16 卡 1101s），钉 1800s 上限，首跑后按 elapsed_s 回填。2026-10-18 同轮删掉 6 个树上已消失的幻影条目（policy 计数=有效计数），并修 `_load_estimated_times` 只读 `test_config.yaml` 的 bug——上游已把表拆到 `estimated_times.yaml`，此前所有 suite 都退化成 600s 默认、调度失明。离线筛选用例，运行时有四个护栏兜住列表过期：allowlist 已覆盖（策略漂移，那些每步都跑）、上游 `skip_tests` 新收入、`_310p` 套件、树上已消失（2026-09-13 幻影文件教训），命中即剔除并记录。`MAIN2MAIN_EXTENDED_MODE=full` 切换为全集解析器（数小时），`MAIN2MAIN_EXTENDED_TEST_CASES` 整体覆盖两种来源（护栏仍生效）。排序（两种模式相同）：测试文件 import 的 `vllm_ascend.*`/`tests.*` 模块与适配 diff 相交的为 tier1 先跑，其余随后，两层内部按预估时长升序；但 gate 不传 `preserve_order`，滚动调度器按 LPT（卡数多→估时长）重排，避免四卡大用例排在单卡之后拉长墙钟。注意 `main2main_tests.json` 不是来源：它是定时回归子集（18 条）且全部 ⊆ 固定集。
 

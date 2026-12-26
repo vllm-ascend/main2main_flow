@@ -277,11 +277,14 @@ def test_render_tolerated_step_preserves_failures_and_final_verdict(ws, from_dis
         _round(ws, "step-1", n, False, {suite: _suite("failed", exit_code=1)})
     _round(ws, "step-2", 0, True, {suite: _suite("passed")})
     tolerated = {"step-1": [suite]}
-    state = SimpleNamespace(current_step=2, step_e2e_tolerated=tolerated)
+    reasons = {"step-1": "repeated failure on unchanged traceback sources"}
+    state = SimpleNamespace(current_step=2, step_e2e_tolerated=tolerated,
+                            step_e2e_defer_reasons=reasons)
     if from_disk:
         (ws / "final_status.json").write_text(json.dumps({
             "status": "failed", "steps_completed": 2,
             "step_e2e_tolerated": tolerated,
+            "step_e2e_defer_reasons": reasons,
         }), encoding="utf-8")
         state = None
     text = rs.render_run_summary(state, pr_note="final quality gate failed")
@@ -290,6 +293,7 @@ def test_render_tolerated_step_preserves_failures_and_final_verdict(ws, from_dis
     assert "| ❌❌❌ | step e2e tolerated |" in text
     assert "| ✅ | shipped |" in text
     assert f"**Failed suites deferred to the final gate**\n\n- `{suite}`" in text
+    assert reasons["step-1"] in text
 
 
 def test_render_zero_progress_round_says_the_fix_changed_nothing(ws):
