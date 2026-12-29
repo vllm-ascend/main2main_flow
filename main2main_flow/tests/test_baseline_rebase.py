@@ -535,3 +535,121 @@ def test_rebase_prompt_renders_for_new_role():
     assert refs == []
     assert re.search(r"\{(?:round|max_rounds|conflict_files|pin_expected)\}",
                      prompt) is None
+
+
+# --- Run 52343353979 (2026-12-28) regressions ------------------------------
+# The 01:00 run died inside ``Create working branch`` after four minutes: the
+# fork's baseline still carried #28862's five commits (sync + 3 review
+# feedback + 1 CI fix, all editing the same GDN files), main already held the
+# squashed equivalent, and replaying them one by one burned the three-round
+# budget on the same files.  The flow step itself never ran, so the run
+# produced no adaptation and no PR.
+
+
+def _review_chain(tmp_path: Path, rounds: int = 3) -> tuple[Path, str]:
+    """Baseline with *rounds* commits editing one file, plus a main edit."""
+    repo = _make_repo(tmp_path, {"gdn.py": "VALUE = 0\n"})
+    _git(repo, "checkout", "baseline")
+    for i in range(1, rounds + 1):
+        _advance(repo, {"gdn.py": f"VALUE = {i}\n"}, f"review feedback #{i}")
+    _git(repo, "checkout", "main")
+    main_sha = _advance(repo, {"gdn.py": "VALUE = 100\n"}, "upstream work")
+    _git(repo, "checkout", "baseline")
+    return repo, main_sha
+
+
+def test_merged_baseline_pr_starts_from_main_without_replay(
+        tmp_path, monkeypatch):
+    repo, main_sha = _review_chain(tmp_path)
+    monkeypatch.setattr(br, "_pr_state_for_commit",
+                        lambda path, sha: ("merged", "#28862 merged at 2026-12-28"))
+    calls = {"adapter": 0}
+
+    def adapter(_inputs):
+        calls["adapter"] += 1
+        return SimpleNamespace(modified_files=[], fatal_reason="",
+                               step_summary="", session_id="")
+
+    result = _run(repo, main_sha, tmp_path, adapter_call=adapter)
+
+    assert result.ok, result.detail
+    assert result.mode == "pr_merged"
+    assert result.use_fresh
+    assert result.pr_state == "merged"
+    assert result.rounds == 0
+    assert calls["adapter"] == 0
+    assert _git(repo, "rev-parse", "HEAD") == main_sha
+
+
+def test_open_baseline_pr_state_is_recorded(tmp_path, monkeypatch):
+    repo, main_sha = _review_chain(tmp_path)
+    monkeypatch.setattr(br, "_pr_state_for_commit",
+                        lambda path, sha: ("open", "#1 still open"))
+    adapter = _adapter({"gdn.py": "VALUE = 200\n"})
+
+    result = _run(repo, main_sha, tmp_path, adapter_call=adapter)
+
+    assert result.pr_state == "open"
+    assert result.mode in {"adapter", "clean"}
+    assert not result.use_fresh
+
+
+def test_pin_comparison_autodetects_vllm_checkout_in_prestep(
+        tmp_path, monkeypatch):
+    # ``Create working branch`` calls rebase_baseline() without vllm_path, so
+    # the identical-pin decision (main_ahead) used to be skipped there and
+    # only taken by the flow 40 minutes later, after a replay that had
+    # already resolved conflicts.
+    repo, main_sha = _review_chain(tmp_path)
+    (repo / "vllm-upstream" / ".git").mkdir(parents=True)
+    monkeypatch.setattr(br, "_pr_state_for_commit",
+                        lambda path, sha: ("unknown", "no PR found"))
+    calls = {"adapter": 0}
+
+    def adapter(_inputs):
+        calls["adapter"] += 1
+        raise AssertionError("main_ahead must not replay")
+
+    result = br.rebase_baseline(repo, upstream_sha=main_sha,
+                                adapter_call=adapter, max_rounds=1,
+                                strict=True)
+
+    assert result.ok, result.detail
+    assert result.mode == "main_ahead"
+    assert result.use_fresh
+    assert result.vllm_path.endswith("vllm-upstream")
+    assert calls["adapter"] == 0
+    assert _git(repo, "rev-parse", "HEAD") == main_sha
+
+
+def test_review_feedback_chain_conflicts_once_after_squash(tmp_path,
+                                                           monkeypatch):
+    repo, main_sha = _review_chain(tmp_path, rounds=3)
+    monkeypatch.setattr(br, "_pr_state_for_commit",
+                        lambda path, sha: ("unknown", "no PR found"))
+    adapter = _adapter({"gdn.py": "VALUE = 42\n"})
+    calls: list[str] = []
+
+    def counting(inputs):
+        calls.append(inputs["conflict_files"])
+        return adapter(inputs)
+
+    result = _run(repo, main_sha, tmp_path, adapter_call=counting)
+
+    assert result.ok, result.detail
+    assert result.squashed_commits == 3
+    assert result.rounds == 1
+    assert len(calls) == 1
+    assert (repo / "gdn.py").read_text(encoding="utf-8") == "VALUE = 42\n"
+
+
+def test_squash_disabled_keeps_commit_chain(tmp_path, monkeypatch):
+    repo, main_sha = _review_chain(tmp_path, rounds=3)
+    monkeypatch.setattr(br, "_pr_state_for_commit",
+                        lambda path, sha: ("unknown", "no PR found"))
+    adapter = _adapter({"gdn.py": "VALUE = 42\n"})
+
+    result = _run(repo, main_sha, tmp_path, adapter_call=adapter, squash=False)
+
+    assert result.squashed_commits == 0
+    assert result.rounds == 1  # budget ran out mid-chain

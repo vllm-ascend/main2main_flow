@@ -383,12 +383,22 @@ def _resolve_test_cases() -> list[str] | None:
 _SMOKE_TRACEBACK_FILE_RE = re.compile(r'File "([^"]+\.py)"')
 _SMOKE_BARE_FILE_RE = re.compile(
     r"\b((?:vllm_ascend|tests|examples)/[\w./-]+\.py):\d+")
-# A collection error whose traceback says vLLM no longer ships a module (or a
-# symbol) the ascend tree imports is adaptation work, not an upstream-inherited
-# red: the import lives in our own file and the adapter can move it.
-_MISSING_VLLM_IMPORT_RE = re.compile(
-    r"No module named ['\"](vllm(?:[.\w]+)?)['\"]"
-    r"|cannot import name ['\"][\w.]+['\"]\s+from\s+['\"](vllm(?:[.\w]+)?)['\"]")
+# A collection error whose traceback says the tree no longer ships a module (or
+# a symbol) that our own import path names is adaptation work, not an
+# upstream-inherited red: the import lives in our files and the adapter can
+# move it.  vllm.* is the upstream-move shape (run 51818474811,
+# ec_connector.example_connector -> ec_connector/example/connector); the
+# other roots are our own tree (run 51880470548: a suite died collecting with
+# `No module named 'tools.send_mm_request'`, exited 2 instead of 4, and the
+# gate recorded `invalid test run or incomplete summary` -> `error` -> no PR).
+# At least one dot is required: a bare ``No module named 'vllm'`` is a broken
+# environment, not an import path we can adapt.
+_LOCAL_IMPORT_MODULE = (
+    r"((?:vllm|vllm_ascend|tools|tests|examples)(?:\.[\w]+)+)")
+_MISSING_LOCAL_IMPORT_RE = re.compile(
+    r"No module named ['\"]" + _LOCAL_IMPORT_MODULE + r"['\"]"
+    r"|cannot import name ['\"][\w.]+['\"]\s+from\s+['\"]"
+    + _LOCAL_IMPORT_MODULE + r"['\"]")
 
 
 def _resolve_release_smoke_cases() -> list[str]:
@@ -3230,17 +3240,24 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
                     new_collection = [
                         t for t in failing
                         if suites[t].get("run_suite_exit_code") == 4]
-                    # A collection error caused by a moved/renamed vLLM
-                    # module is adaptation work (the import lives in our own
-                    # tree), so it must NOT be parked in collection_errors —
-                    # that set is excluded from fix rounds.  Classify it as an
-                    # ordinary own-diff failure instead.  Run 51818474811:
-                    # upstream moved
+                    # An import failure caused by a moved/renamed module (in
+                    # the upstream tree or in ours) is adaptation work, so it
+                    # must NOT be parked in collection_errors — that set is
+                    # excluded from fix rounds.  Classify it as an ordinary
+                    # own-diff failure instead.  Run 51818474811: upstream
+                    # moved
                     # vllm.distributed.ec_transfer.ec_connector.example_connector,
                     # every e2e conftest import died, and the run shipped no PR
-                    # at all on every attempt.
+                    # at all on every attempt.  Run 51880470548: a suite died
+                    # collecting with `No module named 'tools.send_mm_request'`
+                    # and exited 2, which neither the exit-4 rule nor the
+                    # tolerance covered (`invalid test run or incomplete
+                    # summary` -> gate error -> no PR).
+                    collection_like = [
+                        t for t in failing
+                        if suites[t].get("run_suite_exit_code") in (2, 4)]
                     import_blocked = self._collection_import_blockers(
-                        {t: suites[t] for t in new_collection})
+                        {t: suites[t] for t in collection_like})
                     result_out["import_blocked"] = sorted(
                         set(result_out.get("import_blocked") or [])
                         | set(import_blocked))
@@ -3256,9 +3273,11 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
                                  f"(pytest exit 4) — excluded from fix "
                                  f"rounds (adapter cannot fix imports)")
                     for t in import_blocked:
-                        ts_print(f"[gate_e2e] {t}: collection error from a "
-                                 f"moved/renamed vLLM import — entering fix "
-                                 f"rounds (the import path is ours)")
+                        ts_print(f"[gate_e2e] {t}: collection error "
+                                 f"(pytest exit {suites[t].get('run_suite_exit_code')}"
+                                 f") from a moved/renamed import we own — "
+                                 f"entering fix rounds (the import path is "
+                                 f"ours)")
                     result_out["rounds"].append({
                         "round": round_no,
                         "cases": list(pending),
@@ -3906,20 +3925,24 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
 
     def _collection_import_blockers(
             self, collection_suites: dict[str, dict]) -> list[str]:
-        """Collection-error suites broken by a moved/renamed vLLM import.
+        """Collection-error suites broken by a moved import we own.
 
         Run 51818474811: upstream a29e776c moved
         ``vllm.distributed.ec_transfer.ec_connector.example_connector`` to
         ``ec_connector/example/connector.py``, every e2e conftest import
         failed, and the triage saw only pre-existing ascend files (outside
         the adaptation diff) — so all 28 suites were recorded as
-        upstream-inherited and no PR shipped.  The fix is an import path in an
-        ascend file, which the adapter round can make, so these suites must
-        reach it instead of dead-locking the gate forever.
+        upstream-inherited and no PR shipped.  Run 51880470548 added a second
+        shape: ``No module named 'tools.send_mm_request'`` while collecting,
+        pytest exit 2 (not 4), which the gate recorded as ``invalid test run
+        or incomplete summary`` and turned into ``error`` — again no PR.
 
-        Only a missing/renamed ``vllm.*`` import counts: a missing
-        third-party module (numpy, torchcodec, ...) is an environment fault,
-        not adaptation work.
+        Both are an import path in our own files, which the adapter round can
+        fix, so these suites must reach it instead of dead-locking the gate.
+        Only modules under our own roots count (``vllm``, ``vllm_ascend``,
+        ``tools``, ``tests``, ``examples``, at least one dot): a missing
+        third-party module (numpy, torchcodec, ...) or a bare ``vllm`` is an
+        environment fault, not adaptation work.
         """
         blockers: list[str] = []
         for test, result in collection_suites.items():
@@ -3930,7 +3953,7 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
                     encoding="utf-8", errors="replace")
             except OSError:
                 continue
-            if _MISSING_VLLM_IMPORT_RE.search(text):
+            if _MISSING_LOCAL_IMPORT_RE.search(text):
                 blockers.append(test)
         return sorted(blockers)
 
