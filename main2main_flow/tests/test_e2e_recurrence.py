@@ -2,12 +2,15 @@
 """Isolate base probes and require concrete evidence before saving an AI round."""
 
 import json
+import os
 import subprocess
 from pathlib import Path
 
 import pytest
+from packaging.version import Version
 
 from main2main_flow.scripts.utils import e2e_recurrence as recurrence
+from main2main_flow.scripts.utils import run_tests as rt
 
 
 FILE = "tests/e2e/one_card/test_demo.py"
@@ -139,20 +142,74 @@ def test_detached_probe_once_preserves_live_checkouts(history, tmp_path, monkeyp
         assert recurrence.run_git(repo, "worktree", "list", "--porcelain").count("worktree ") == 1
 
 
+@pytest.mark.parametrize("override", [None, "dev"])
+def test_baseline_probe_version_falls_back_without_generated_file(history, monkeypatch, override):
+    commit_pair(history)
+    monkeypatch.delenv("VLLM_VERSION", raising=False)
+    env = {} if override is None else {"VLLM_VERSION": override}
+    rt._set_baseline_vllm_version(history.vllm, env)
+    assert env["VLLM_VERSION"] == "0.0.0.dev0"
+    assert Version(env["VLLM_VERSION"]).is_devrelease
+    assert Version(env["VLLM_VERSION"]) != Version("0.28.0")
+    assert "VLLM_VERSION" not in os.environ
+
+
+def test_baseline_probe_version_uses_stable_exact_tag_and_preserves_override(history):
+    commit_pair(history)
+    recurrence.run_git(history.vllm, "tag", "v1.2.3rc1")
+    env = {}
+    rt._set_baseline_vllm_version(history.vllm, env)
+    assert env["VLLM_VERSION"] == "0.0.0.dev0"
+
+    recurrence.run_git(history.vllm, "tag", "v1.2.3")
+    env = {}
+    rt._set_baseline_vllm_version(history.vllm, env)
+    assert env["VLLM_VERSION"] == "1.2.3"
+
+    env["VLLM_VERSION"] = "2.0.0rc1+local"
+    rt._set_baseline_vllm_version(history.vllm, env)
+    assert env["VLLM_VERSION"] == "2.0.0rc1+local"
+
+
+def test_baseline_probe_version_leaves_generated_version_untouched(history, monkeypatch):
+    write(history.vllm / "vllm/_version.py", "__version__ = '1.2.3'\n")
+    monkeypatch.setattr(rt.subprocess, "run", lambda *args, **kwargs: pytest.fail("unexpected git call"))
+    env = {"VLLM_VERSION": "dev"}
+    rt._set_baseline_vllm_version(history.vllm, env)
+    assert env == {"VLLM_VERSION": "dev"}
+
+
 def test_probe_runs_real_pytest_on_both_original_trees(history, tmp_path, monkeypatch):
     monkeypatch.setenv("ASCEND_RT_VISIBLE_DEVICES", "0")
     monkeypatch.setenv("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
     monkeypatch.delenv("PYTEST_ADDOPTS", raising=False)
     monkeypatch.delenv("MAIN2MAIN_PAIR_ALIGNED_DEVICES", raising=False)
-    write(history.vllm / "vllm/__init__.py", "version = 'original'")
-    write(history.ascend / "vllm_ascend/__init__.py", "version = 'original'")
+    monkeypatch.delenv("VLLM_VERSION", raising=False)
+    write(history.vllm / "vllm/__init__.py", '''try:
+    from ._version import __version__
+except ImportError:
+    __version__ = "dev"
+version = "original"
+''')
+    write(history.ascend / "vllm_ascend/__init__.py", '''import os
+from packaging.version import Version
+import vllm
+version = "original"
+
+def vllm_version_is(target):
+    return Version(os.environ.get("VLLM_VERSION", vllm.__version__)) == Version(target)
+''')
     write(history.ascend / FILE, '''
+import os
 import pytest
 import vllm, vllm_ascend
 
 @pytest.mark.parametrize("name", ["param"])
 def test_decode(name):
     assert (vllm.version, vllm_ascend.version) == ("original", "original")
+    assert vllm.__version__ == "dev"
+    assert os.environ["VLLM_VERSION"] == "0.0.0.dev0"
+    assert not vllm_ascend.vllm_version_is("0.28.0")
     print('File "/tmp/vllm_ascend/ops/dispatch.py", line 88, in dispatch')
     raise ValueError("synthetic failure")
 ''')
@@ -163,3 +220,5 @@ def test_decode(name):
     assert set(evidence) == {CASE}
     report = next((tmp_path / "base_e2e/tests").glob("*-summary.json"))
     assert json.loads(report.read_bytes())["code_bugs"][0]["error_type"] == "ValueError"
+    assert "VLLM_VERSION" not in os.environ
+    assert not (history.vllm / "vllm/_version.py").exists()

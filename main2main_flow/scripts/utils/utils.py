@@ -31,8 +31,7 @@ UpgradePartial = "UpgradePartial"
 HasCommit = "HasCommit"
 HasNoCommit = "HasNoCommit"
 
-import os as _os
-_ws_env = _os.environ.get("MAIN2MAIN_WORKSPACE", "")
+_ws_env = os.environ.get("MAIN2MAIN_WORKSPACE", "")
 WORKSPACE_DIR = Path(_ws_env) if _ws_env else (Path(__file__).parent.parent.parent / "workspace")
 # Standalone reports live outside source checkouts; kickoff owns workspace copies.
 INTERFACE_RUN_DIR = "interface_scan"
@@ -85,6 +84,7 @@ PR_CI_WATCH_RESULT_FILE = "pr_ci_watch_result.json"
 # Gate main e2e evidence (flow._run_gate_e2e), written into quality_gate/.
 GATE_E2E_RESULT_FILE = "gate_e2e_result.json"
 GATE_E2E_INHERITED_FILE = "gate_e2e_inherited.json"
+E2E_SERIAL_RETRY_DIR = "serial-retry"
 # Final quality gate failure classification (flow._final_quality_gate),
 # written into quality_gate/.  kind = static | e2e | smoke, plus failed
 # check names / UT nodes for the PR body and branch-backup decision.

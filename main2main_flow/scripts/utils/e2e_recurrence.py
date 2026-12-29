@@ -184,6 +184,12 @@ class E2EHistory:
             ts_print(f"[base_e2e] cannot record comparison: {exc}")
         return reason
 
+    def unconfirmed(self, failing: list[str], suites: dict) -> list[str]:
+        """An attempted comparison without a matching failure cannot prove inheritance."""
+        return [name for name in failing
+                if (name in self.probed or name.split("::")[0] in self.probed)
+                and not self.matches_baseline({name: suites[name]}, [name])]
+
     def matches_baseline(self, suites: dict, failing: list[str]) -> bool:
         if not failing or not self.baseline:
             return False

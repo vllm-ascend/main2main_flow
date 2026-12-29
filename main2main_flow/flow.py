@@ -25,6 +25,7 @@ from main2main_flow.scripts.agent.opencode_adapter import (
 from main2main_flow.scripts.utils import ci_config_guard
 from main2main_flow.scripts.utils.baseline_rebase import rebase_baseline
 from main2main_flow.scripts.utils.detect_commits import detect
+from main2main_flow.scripts.utils.e2e_environment import confirm_port_conflict, contention
 from main2main_flow.scripts.utils.e2e_recurrence import (
     E2EHistory, ordinary_failure as _ordinary_e2e_failure)
 from main2main_flow.scripts.utils.plan_steps import emit_plan_summary, run_plan
@@ -453,7 +454,7 @@ def _resolve_gate_e2e_policy_cases() -> list[str]:
 
 
 def _gate_e2e_summary() -> str:
-    """One-line gate-e2e status for the PR body / final summary.
+    """Gate E2E status and any environmental exclusions for the PR body / final summary.
 
     Empty when the wide gate e2e didn't produce evidence (legacy fallback
     mode, disabled, skipped, no cases) — the description must not promise
@@ -499,6 +500,13 @@ def _gate_e2e_summary() -> str:
         if data.get("vllm_commit_mismatch"):
             actual = data.get("vllm_commit_actual") or "unknown"
             line += f" (checkout mismatch: `{actual[:8]}`)"
+    conflicts = data.get("environment_excluded") or {}
+    if conflicts:
+        shown = ", ".join(f"`{case}`" for case in sorted(conflicts))
+        line += (f"\n\nSerial retries confirmed port conflicts in {shown}. "
+                 "These suites are excluded from the failure count and tolerance budget. "
+                 "If PR CI fails on infrastructure, comment `/ci rerun`. "
+                 "For reproducible code failures, comment `/pr main2main --fix`.")
     return line
 
 
@@ -858,6 +866,7 @@ class Main2MainState(BaseModel):
     # Provisional only. The final gate must re-run these selectors even
     # when a subsequent step passed or the extended set excludes them.
     step_e2e_tolerated: dict[str, list[str]] = {}
+    step_e2e_environment: dict[str, list[str]] = {}
     step_e2e_defer_reasons: dict[str, str] = {}
 
     # Set by _ai_analysis: True if the adapter's analysis found the step
@@ -882,8 +891,8 @@ class Main2MainState(BaseModel):
 
     @property
     def deferred_e2e_cases(self) -> list[str]:
-        return sorted({case for cases in self.step_e2e_tolerated.values()
-                       for case in cases})
+        return sorted({case for results in (self.step_e2e_tolerated, self.step_e2e_environment)
+                       for cases in results.values() for case in cases})
 
 
 class Main2MainFlow:
@@ -1416,6 +1425,8 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
             if self.state.step_e2e_tolerated:
                 status_json["step_e2e_tolerated"] = self.state.step_e2e_tolerated
                 status_json["step_e2e_defer_reasons"] = self.state.step_e2e_defer_reasons
+            if self.state.step_e2e_environment:
+                status_json["step_e2e_environment"] = self.state.step_e2e_environment
             WORKSPACE_DIR.mkdir(parents=True, exist_ok=True)
             (WORKSPACE_DIR / FINAL_STATUS_FILE).write_text(
                 json.dumps(status_json, indent=2, ensure_ascii=False) + "\n",
@@ -2496,7 +2507,7 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
         # cumulative state is unvalidated: the LAST step skipped its
         # per-step e2e (no-op judgment may be wrong) or failed.
         need_regression_e2e = (not self.state.last_step_e2e_passed
-                               or bool(self.state.step_e2e_tolerated))
+                               or bool(self.state.deferred_e2e_cases))
         e2e_attempts_left = 4
         # MAIN2MAIN_EXTENDED_E2E=0 escapes to the legacy 23-case regression
         # e2e (same-tree flake retry + revert semantics, _run_e2e_test_for_
@@ -3095,6 +3106,7 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
             cases = list(dict.fromkeys([*pruned["cases"], *step_cases]))
             if deferred:
                 result_out["step_e2e_tolerated"] = self.state.step_e2e_tolerated
+                result_out["step_e2e_environment"] = self.state.step_e2e_environment
                 ts_print(f"[gate_e2e] rechecking {len(deferred)} deferred "
                          f"step suite(s): {', '.join(sorted(deferred))}")
             result_out.update({
@@ -3163,6 +3175,9 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
             round_no = 0
             prev_failing: set[str] | None = None
             flake_retried = False
+            serial_retry: dict[str, str] = {}
+            excluded: dict[str, str] = {}
+            result_out["environment_excluded"] = excluded
             diff_files: set[str] | None = None
             collection_suites: dict[str, dict] = {}
             status = "unknown"
@@ -3199,6 +3214,7 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
                             patch_path=str(patch_path),
                             step_id=GATE_E2E_STEP_ID,
                             test_cases=pending,
+                            sequential=bool(serial_retry),
                             test_timeouts=_resolve_test_timeouts(),
                             remote=(os.getenv("MAIN2MAIN_RUN_TESTS_REMOTE")
                                     or None),
@@ -3229,10 +3245,18 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
                     # run_tests drops missing selectors. Losing a previously
                     # failing test must never turn a gate green.
                     unverified_edit = False
-                    missing = sorted(deferred.intersection(pending) - suites.keys())
+                    required = set(pending) if round_no > 1 else deferred.intersection(pending)
+                    missing = sorted(required - suites.keys())
                     if missing:
                         result_out["missing_deferred"] = missing
                         raise RunTestsError(f"Missing deferred E2E results: {missing}")
+                    for test in suites:
+                        excluded.pop(test, None)
+                    for test, reason in serial_retry.items():
+                        if confirm_port_conflict(reason, suites[test]):
+                            excluded[test] = reason
+                            ts_print(f"[gate_e2e] {test}: serial retry confirmed port "
+                                     "conflict, excluded from failure and tolerance counts")
                     failing = sorted(
                         t for t, r in suites.items()
                         if r.get("ci_result") not in PASS_RESULTS
@@ -3278,19 +3302,26 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
                                  f") from a moved/renamed import we own — "
                                  f"entering fix rounds (the import path is "
                                  f"ours)")
+                    confirmed = sorted(excluded.keys() & suites.keys())
+                    verdict = result.get("ci_result")
+                    if confirmed and not failing and verdict == "failed":
+                        verdict = "env_flake_pass"
                     result_out["rounds"].append({
                         "round": round_no,
                         "cases": list(pending),
+                        "serial_retry": serial_retry,
+                        "environment_excluded": confirmed,
                         "failing": failing,
                         "collection_errors": new_collection,
-                        "ci_result": result.get("ci_result"),
+                        "ci_result": verdict,
                         "elapsed_s": result.get("elapsed_s"),
                         "result_path": str(result_path),
                     })
+                    serial_retry = {}
                     real_failing = [t for t in failing
                                     if t not in set(collection_errors)]
-                    if (result.get("ci_result") in ("harness_error", "summary_error")
-                            or (result.get("ci_result") == "failed" and not failing)
+                    if (verdict in ("harness_error", "summary_error")
+                            or (verdict == "failed" and not failing)
                             or any(not _ordinary_e2e_failure(suites[t])
                                    and t not in set(import_blocked)
                                    for t in real_failing)):
@@ -3304,6 +3335,11 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
                         # gate's same-tree flake rule, delta-sized).
                         flake_retried = True
                         pending = real_failing
+                        serial_retry = {t: reason for t in pending
+                                        if (reason := contention(suites[t]))}
+                        if serial_retry:
+                            ts_print("[gate_e2e] suspected device or port contention, "
+                                     "running failed suites one at a time")
                         ts_print("[gate_e2e] retrying the failed suite(s) "
                                  "once on the same tree (flake check)")
                         continue
@@ -3333,24 +3369,26 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
                         triage_suites[t] = suites[t]
                     failure_files = self._smoke_failure_files(
                         {"result": {"suite_results": triage_suites}})
-                    if (failure_files and not (set(failure_files)
-                                               & diff_files)
-                            and not import_blocked):
-                        status = "inherited"
-                        result_out["inherited_files"] = failure_files
-                        ts_print(f"[gate_e2e] failures are UPSTREAM-INHERITED "
-                                 f"(root cause in "
-                                 f"{', '.join(failure_files[:3])} — none of "
-                                 f"them is in this adaptation's diff); "
-                                 f"recorded — blocking unless "
-                                 f"MAIN2MAIN_GATE_E2E_TOLERATE_FAILURES "
-                                 f"allows a residual red")
-                        self._record_inherited_smoke(
-                            {"detail_files": [str(result_path)],
-                             "result": {"suite_results": triage_suites}},
-                            gate_dir, failure_files,
-                            filename=GATE_E2E_INHERITED_FILE)
-                        break
+                    if failure_files and set(failure_files).isdisjoint(diff_files) and not import_blocked:
+                        # A failed kickoff probe (or a different baseline error)
+                        # leaves inheritance unproven. Try one bounded repair.
+                        unconfirmed = (self._e2e_history and not collection_suites
+                                       and self._e2e_history.unconfirmed(real_failing, suites))
+                        if unconfirmed and not result_out["fix_actions"] and fix_rounds_left > 0:
+                            result_out["unconfirmed_baseline"] = unconfirmed
+                            ts_print("[gate_e2e] no matching baseline evidence for "
+                                     f"{unconfirmed}, trying one repair")
+                        else:
+                            status = "inherited"
+                            result_out["inherited_files"] = failure_files
+                            ts_print("[gate_e2e] traceback outside the adaptation diff, "
+                                     "applying the residual failure limit")
+                            self._record_inherited_smoke(
+                                {"detail_files": [str(result_path)],
+                                 "result": {"suite_results": triage_suites}},
+                                gate_dir, failure_files,
+                                filename=GATE_E2E_INHERITED_FILE)
+                            break
                     if not real_failing:
                         # Only collection-error suites remain and they touch
                         # this diff (or left no parseable traceback) — the
@@ -3449,8 +3487,11 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
                     unverified_edit = True
                     # The adapter changed the tested tree. Recheck every
                     # provisional failure on that tree alongside the delta.
-                    pending = sorted((set(real_failing) | deferred)
+                    pending = sorted((set(real_failing) | deferred | set(excluded))
                                      - set(collection_errors))
+                    # Reconfirm any excluded suite on the edited tree.
+                    if excluded:
+                        flake_retried = False
             finally:
                 if saved_skip_pip:
                     os.environ["SKIP_PIP_INSTALL"] = saved_skip_pip
@@ -3603,6 +3644,7 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
                     step_id=step_id,
                     test_cases=cases,
                     use_vllm_source=True,
+                    retry_contention=True,
                     test_timeouts=_resolve_test_timeouts(),
                     remote=os.getenv("MAIN2MAIN_RUN_TESTS_REMOTE") or None,
                     round_number=0,
@@ -4687,6 +4729,7 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
                     test_timeouts=_resolve_test_timeouts(),
                     remote=os.getenv("MAIN2MAIN_RUN_TESTS_REMOTE") or None,
                     round_number=self.state.retry_count,
+                    retry_contention=True,
                     log_dir=str(WORKSPACE_DIR / STEPS_DIR),
                 )
             except (RunTestsError, SystemExit) as exc:
@@ -4716,6 +4759,14 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
     def _finish_e2e_round(self, step_id: str, result: dict) -> bool:
         """Record one e2e round's verdict and remember what to re-run next."""
         test_passed = result.get("can_commit", False)
+        rows = result.get("suite_results") or {}
+        if isinstance(rows, list):
+            rows = {r["test"]: r for r in rows if isinstance(r, dict) and r.get("test")}
+        conflicts = [test for test, row in rows.items()
+                     if isinstance(row, dict) and row.get("environment_reason") == "port_conflict"]
+        if conflicts:
+            previous = self.state.step_e2e_environment.get(step_id, [])
+            self.state.step_e2e_environment[step_id] = sorted(set(previous + conflicts))
         # Write the e2e result dict to a known path so fix-mode error_logs
         # can reference it.  run_tests also writes this file, but the dict
         # is already returned — write it here so the path is predictable.
@@ -4741,7 +4792,7 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
             # directly (extraction logic lives with the classifiers in
             # run_tests so both execution paths stay byte-identical).
             detail_file = build_test_errors_detail(
-                result.get("suite_results", {}), self.state.retry_count,
+                {t: row for t, row in rows.items() if t not in conflicts}, self.state.retry_count,
                 tests_dir, Path(summary_log))
             self.state.test_errors = (
                 [str(detail_file), summary_log] if detail_file
@@ -5377,6 +5428,8 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
         if self.state.step_e2e_tolerated:
             status_json["step_e2e_tolerated"] = self.state.step_e2e_tolerated
             status_json["step_e2e_defer_reasons"] = self.state.step_e2e_defer_reasons
+        if self.state.step_e2e_environment:
+            status_json["step_e2e_environment"] = self.state.step_e2e_environment
         (WORKSPACE_DIR / FINAL_STATUS_FILE).write_text(
             json.dumps(status_json, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
         )

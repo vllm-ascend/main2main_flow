@@ -22,6 +22,54 @@ from main2main_flow.scripts.utils.run_tests import (
     _validate_pair_aligned,
 )
 
+@pytest.mark.parametrize("scheduler", ["rolling", "rounds"])
+@pytest.mark.parametrize("second", ["port", "green", "assertion"])
+def test_step_port_conflict_serial_confirmation(tmp_path, monkeypatch, scheduler, second):
+    case = "tests/e2e/pull_request/one_card/test_port.py"
+    (tmp_path / case).parent.mkdir(parents=True)
+    (tmp_path / case).write_text("def test_port(): pass\n", encoding="utf-8")
+    monkeypatch.setenv("ASCEND_RT_VISIBLE_DEVICES", "0")
+    monkeypatch.setenv("MAIN2MAIN_TEST_SCHEDULER", scheduler)
+    monkeypatch.delenv("MAIN2MAIN_PAIR_ALIGNED_DEVICES", raising=False)
+    logs = []
+
+    def run(cmd, cwd, log_path, env, **kw):
+        logs.append(log_path)
+        mode = "port" if len(logs) == 1 else second
+        message = ("AssertionError: mismatch" if mode == "assertion"
+                   else "OSError: [Errno 98] Address already in use")
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        log_path.write_text("1 passed" if mode == "green" else
+                            f"=== short test summary info ===\nFAILED {case}::test_port - {message}\n"
+                            "=== 1 failed ===\n", encoding="utf-8")
+        return 0 if mode == "green" else 1
+
+    monkeypatch.setattr(rt, "_run_to_log", run)
+    result = rt.run_tests(tmp_path, "base", tmp_path, "asc", step_id="step-1",
+                          test_cases=[case], log_dir=tmp_path, retry_contention=True, skip_setup=True)
+    assert len(logs) == 2 and logs[0] != logs[1] and all(p.is_file() for p in logs)
+    assert result["ci_result"] == {"port": "env_flake_pass", "green": "passed", "assertion": "failed"}[second]
+    assert result["can_commit"] == (second != "assertion")
+    assert result["suite_results"][case]["serial_retry"]["first_attempt"]["ci_result"] == "failed"
+
+
+@pytest.mark.parametrize("extra", [
+    "RuntimeError: error code is 107020",
+    "RuntimeError: shape mismatch",
+    "TypeError: unexpected keyword argument",
+    "FAILED tests/e2e/test_x.py::test_y - AssertionError: mismatch",
+    "ERROR collecting tests/e2e/test_x.py",
+    "1 error",
+])
+def test_port_warning_with_another_error_is_not_exempt(tmp_path, extra):
+    log = tmp_path / "log"
+    log.write_text("FAILED tests/e2e/test_x.py::test_x - RuntimeError: EADDRINUSE\n" + extra,
+                   encoding="utf-8")
+    suite = {"log_path": str(log), "run_suite_exit_code": 1, "failed_test_cases_count": 1,
+             "ci_result": "failed"}
+    assert not rt.confirm_port_conflict("port_conflict", suite)
+
+
 def _make_round(*counts):
     """One round of tests whose paths encode the given card counts."""
     slugs = {

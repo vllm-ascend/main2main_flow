@@ -127,6 +127,7 @@ def _script_run_tests(monkeypatch, f, outcomes):
 
     def fake(**kw):
         calls.append({"test_cases": list(kw.get("test_cases") or []),
+                      "sequential": kw.get("sequential", False),
                       "log_dir": kw.get("log_dir"),
                       "round_number": kw.get("round_number"),
                       "preserve_order": kw.get("preserve_order")})
@@ -1259,3 +1260,78 @@ def test_exit_two_without_import_cause_is_not_import_blocked(
     out = f._run_gate_e2e(tmp_path / "quality_gate")
     assert not out.get("import_blocked")
     assert out["status"] == "error"
+
+
+def _port_failure(tmp_path, extra=""):
+    log = tmp_path / "bind.log"
+    log.write_text("Communication_Error_Bind_IP_Port(EI0019): port 60000 has already been bound.\n"
+                   + extra + "\nFAILED " + CASE_A + "::test_x - RuntimeError: Engine core initialization failed.\n",
+                   encoding="utf-8")
+    return dict(_suite(CASE_A)[1], log_path=str(log), failed_test_cases_count=1)
+
+
+def test_confirmed_port_conflict_spends_no_tolerance(monkeypatch, tmp_path):
+    f = _gate_e2e_flow(monkeypatch, tmp_path, cases=[CASE_A, CASE_B])
+    monkeypatch.setenv("MAIN2MAIN_GATE_E2E_TOLERATE_FAILURES", "1")
+    calls = _script_run_tests(monkeypatch, f, [
+        _rt_result({CASE_A: _port_failure(tmp_path), CASE_B: _suite(CASE_B)[1]})
+        for _ in range(2)])
+    payloads = _capture_adapter(monkeypatch, f)
+    _triage(monkeypatch, f, [OWN_FILE])
+    out = f._run_gate_e2e(tmp_path / "quality_gate")
+    assert [c["sequential"] for c in calls] == [False, True]
+    assert out["status"] == "tolerated" and out["tolerated_failing"] == [CASE_B]
+    assert out["environment_excluded"] == {CASE_A: "port_conflict"}
+    assert not payloads
+    body = flow_mod._gate_e2e_summary()
+    assert CASE_A in body and "/ci rerun" in body and "/pr main2main --fix" in body
+
+
+def test_environment_only_in_strict_mode_rechecked_from_step(monkeypatch, tmp_path):
+    f = _gate_e2e_flow(monkeypatch, tmp_path, cases=[])
+    monkeypatch.setenv("MAIN2MAIN_GATE_E2E_TOLERATE_FAILURES", "0")
+    f._finish_e2e_round("step-1", {"can_commit": True, "ci_result": "env_flake_pass",
+        "suite_results": {CASE_A: {"ci_result": "env_flake_pass", "environment_reason": "port_conflict"}}})
+    assert not f.state.step_e2e_tolerated
+    calls = _script_run_tests(monkeypatch, f, [
+        _rt_result({CASE_A: _port_failure(tmp_path)}) for _ in range(2)])
+    out = f._run_gate_e2e(tmp_path / "quality_gate")
+    assert [c["test_cases"] for c in calls] == [[CASE_A], [CASE_A]]
+    assert out["status"] == "passed" and not out["final"]["failing"]
+    assert not out.get("tolerated") and out["environment_excluded"] == {CASE_A: "port_conflict"}
+
+
+def test_device_timeout_with_bind_warning_stays_blocking(monkeypatch, tmp_path):
+    f = _gate_e2e_flow(monkeypatch, tmp_path, cases=[CASE_A])
+    monkeypatch.setenv("MAIN2MAIN_GATE_E2E_TOLERATE_FAILURES", "0")
+    calls = _script_run_tests(monkeypatch, f, [_rt_result({
+        CASE_A: _port_failure(tmp_path, "error code is 507014\nfault kernel_name=GroupedMatmul")})])
+    _triage(monkeypatch, f, [OWN_FILE])
+    out = f._run_gate_e2e(tmp_path / "quality_gate")
+    assert calls[1]["sequential"] and not out["environment_excluded"]
+    assert out["status"] == "inherited" and out["final"]["failing"] == [CASE_A]
+
+
+def test_serial_retry_cannot_lose_the_other_failure(monkeypatch, tmp_path):
+    f = _gate_e2e_flow(monkeypatch, tmp_path, cases=[CASE_A, CASE_B])
+    monkeypatch.setenv("MAIN2MAIN_GATE_E2E_TOLERATE_FAILURES", "1")
+    _script_run_tests(monkeypatch, f, [
+        _rt_result({CASE_A: _port_failure(tmp_path), CASE_B: _suite(CASE_B)[1]}),
+        _rt_result({CASE_A: _port_failure(tmp_path)})])
+    out = f._run_gate_e2e(tmp_path / "quality_gate")
+    assert out["status"] == "error" and out["missing_deferred"] == [CASE_B]
+
+
+def test_failed_baseline_probe_permits_one_outside_diff_repair(monkeypatch, tmp_path):
+    f = _gate_e2e_flow(monkeypatch, tmp_path, cases=[CASE_A])
+    f._e2e_history = flow_mod.E2EHistory(tmp_path, tmp_path, "asc", "up", tmp_path)
+    f._e2e_history.probed.add(CASE_A)
+    monkeypatch.setenv("MAIN2MAIN_GATE_E2E_TOLERATE_FAILURES", "0")
+    monkeypatch.setattr(flow_mod, "build_test_errors_detail", lambda *a: None)
+    calls = _script_run_tests(monkeypatch, f, [_rt_result(dict([_suite(CASE_A)]))])
+    payloads = _capture_adapter(monkeypatch, f)
+    _triage(monkeypatch, f, [OWN_FILE])
+    out = f._run_gate_e2e(tmp_path / "quality_gate")
+    assert len(payloads) == 1 and len(calls) == 3
+    assert out["unconfirmed_baseline"] == [CASE_A]
+    assert out["status"] == "inherited"

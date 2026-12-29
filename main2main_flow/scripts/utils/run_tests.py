@@ -54,7 +54,8 @@ from collections.abc import Callable
 from contextlib import nullcontext
 from pathlib import Path
 
-from main2main_flow.scripts.utils.utils import ts_print
+from main2main_flow.scripts.utils.e2e_environment import confirm_port_conflict, contention
+from main2main_flow.scripts.utils.utils import E2E_SERIAL_RETRY_DIR, ts_print
 
 
 class RunTestsError(RuntimeError):
@@ -1686,6 +1687,37 @@ def _run_one_test(cmd: list[str], log_path: Path, summary_path: Path,
 # main entry point
 # =============================================================================
 
+def _set_baseline_vllm_version(vllm_path: Path, env: dict[str, str]) -> None:
+    """Give a detached baseline checkout a PEP 440 version for its pytest children."""
+    if (vllm_path / "vllm" / "_version.py").is_file():
+        return
+
+    override = env.get("VLLM_VERSION")
+    if override:
+        from packaging.version import InvalidVersion, Version
+
+        try:
+            Version(override)
+        except InvalidVersion:
+            pass
+        else:
+            return
+
+    try:
+        proc = subprocess.run(
+            ["git", "tag", "--points-at", "HEAD"], cwd=vllm_path,
+            capture_output=True, text=True, timeout=30,
+        )
+        tags = proc.stdout.splitlines() if proc.returncode == 0 else []
+    except (OSError, subprocess.TimeoutExpired):
+        tags = []
+    stable = sorted({match.group(1) for tag in tags
+                     if (match := re.fullmatch(r"v([0-9]+\.[0-9]+\.[0-9]+)", tag.strip()))})
+    env["VLLM_VERSION"] = stable[0] if stable else "0.0.0.dev0"
+    ts_print("  Baseline vLLM source has no generated _version.py, "
+             f"pytest children use VLLM_VERSION={env['VLLM_VERSION']}")
+
+
 def _use_vllm_checkout(vllm_path: Path, ascend_path: Path, env: dict[str, str],
                        import_dir: Path) -> None:
     """Keep the local gate on the verified source tree after a step rollback."""
@@ -1750,6 +1782,7 @@ def run_tests(
     preserve_order: bool = False,
     scheduler: str = "rolling",
     use_vllm_source: bool = False,
+    retry_contention: bool = False,
 ) -> dict:
     """Run end-to-end tests for a main2main step.
 
@@ -1762,6 +1795,8 @@ def run_tests(
                     setup_env would reset the tree and reinstall).
         use_vllm_source: Prepend the checked-out vLLM tree to the local
                          pytest environment and verify its import path.
+        retry_contention: Retry suspected port/device contention alone after
+                          all suites finish. The wide gate owns its own retry.
         card_overrides: Per-test card counts (authoritative over the path
                         heuristic — test_config.yaml routing can differ,
                         e.g. 310p_x4 for a one_card path, a3_x2 for NPU
@@ -1969,6 +2004,8 @@ def run_tests(
     with (tempfile.TemporaryDirectory(prefix="m2m-vllm-") if local_source else nullcontext()) as import_dir:
         if import_dir:
             _use_vllm_checkout(vllm_path, ascend_path, env, Path(import_dir))
+            if step_id == "base_e2e":
+                _set_baseline_vllm_version(vllm_path, env)
         if not remote_host and not skip_setup:
             _collect_only_check(ascend_path, test_files, env)
 
@@ -1979,23 +2016,22 @@ def run_tests(
         launches_info: list[dict] = []
         peak_cards = 0
 
-        if use_rolling:
-            def _launch(test: str, devices: list[int]) -> dict:
-                slug = test.replace("/", "__").replace(".py", "").replace("::", "--")
-                lp = ci_dir / f"round-{round_number}-{slug}.log"
-                sp = ci_dir / f"round-{round_number}-{slug}-summary.json"
-                dev_str = ",".join(map(str, devices))
-                cmd = _build_test_cmd(test, dev_str, ascend_path=ascend_path,
-                                      remote_host=remote_host,
-                                      remote_container=remote_container,
-                                      remote_ascend=remote_ascend,
-                                      mock=mock, mock_scale=mock_scale, s_env=env)
-                return _run_one_test(cmd, lp, sp, test, dev_str, ci_log_summary,
-                                     ascend_path, step_id, round_number, env.copy(),
-                                     is_remote=bool(remote_host), is_mock=mock,
-                                     timeout_s=(test_timeouts.get(test)
-                                                if test_timeouts else None))
+        def _launch(test: str, devices: list[int] | str, directory: Path = ci_dir) -> dict:
+            slug = test.replace("/", "__").replace(".py", "").replace("::", "--")
+            lp = directory / f"round-{round_number}-{slug}.log"
+            sp = directory / f"round-{round_number}-{slug}-summary.json"
+            dev_str = devices if isinstance(devices, str) else ",".join(map(str, devices))
+            cmd = _build_test_cmd(test, dev_str, ascend_path=ascend_path,
+                                  remote_host=remote_host,
+                                  remote_container=remote_container,
+                                  remote_ascend=remote_ascend,
+                                  mock=mock, mock_scale=mock_scale, s_env=env)
+            return _run_one_test(cmd, lp, sp, test, dev_str, ci_log_summary,
+                                 ascend_path, step_id, round_number, env.copy(),
+                                 is_remote=bool(remote_host), is_mock=mock,
+                                 timeout_s=test_timeouts.get(test) if test_timeouts else None)
 
+        if use_rolling:
             all_results, launches_info, peak_cards = _execute_rolling(
                 test_files, capacity=capacity, pool=usable_pool,
                 est_times=est_times, overriders=overriders,
@@ -2009,18 +2045,7 @@ def run_tests(
                 with concurrent.futures.ThreadPoolExecutor(max_workers=len(rnd)) as executor:
                     futs = {}
                     for test, devices in rnd:
-                        slug = test.replace("/", "__").replace(".py", "").replace("::", "--")
-                        lp = ci_dir / f"round-{round_number}-{slug}.log"
-                        sp = ci_dir / f"round-{round_number}-{slug}-summary.json"
-                        cmd = _build_test_cmd(test, devices, ascend_path=ascend_path,
-                                              remote_host=remote_host, remote_container=remote_container,
-                                              remote_ascend=remote_ascend,
-                                              mock=mock, mock_scale=mock_scale, s_env=env)
-                        fut = executor.submit(_run_one_test, cmd, lp, sp, test, devices,
-                                              ci_log_summary, ascend_path,
-                                              step_id, round_number, env.copy(),
-                                              is_remote=bool(remote_host), is_mock=mock,
-                                              timeout_s=test_timeouts.get(test) if test_timeouts else None)
+                        fut = executor.submit(_launch, test, devices)
                         futs[fut] = test
                         ts_print(f"  [{test}] started ({_test_cards(test)} card(s))", flush=True)
 
@@ -2051,6 +2076,19 @@ def run_tests(
                     remote_ci = f"{remote_log_dir}/{step_id}/tests"
                     ts_print(f"  Pulling remote logs: {remote_host}:{remote_ci} -> {ci_dir}", flush=True)
                     _sync_remote_dir(remote_host, remote_ci, ci_dir)
+
+        if retry_contention and not mock:
+            for index, first in enumerate(all_results):
+                reason = contention(first)
+                if not reason:
+                    continue
+                test = first["test"]
+                ts_print(f"[e2e] {test}: {reason}, retrying alone")
+                retry = _launch(test, usable_pool[:_test_cards(test)], ci_dir / E2E_SERIAL_RETRY_DIR)
+                if confirm_port_conflict(reason, retry):
+                    ts_print(f"[e2e] {test}: confirmed port conflict, excluding from failures")
+                retry["serial_retry"] = {"reason": reason, "first_attempt": first}
+                all_results[index] = retry
 
     total_elapsed = time.monotonic() - t0
     if use_rolling:
