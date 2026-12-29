@@ -641,6 +641,11 @@ module to its new home (moving the transformers pin in BOTH
 `requirements.txt` and `pyproject.toml` if it went there) — never add a
 mypy override.  Mechanical fixes — do NOT re-analyze the upstream patch.
 
+When a UT repair edits tests, resolve typing issues in the same edit.
+In a mypy-only round preserve assertions, expected values and runtime behavior.
+Prefer precise annotations and type narrowing. Changing an assertion or
+expected value can cause the flow to restore the pre-fix test file.
+
 **A test-side import rewritten to fix a collection error must carry its
 mypy ignore in the SAME edit.**  When a test fails collection because its
 package name resolves into the vLLM tree (e.g. vLLM ships a regular

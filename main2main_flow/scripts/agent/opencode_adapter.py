@@ -10,6 +10,7 @@ All JSON events streamed to console and logged under step_dir.
 from __future__ import annotations
 
 import json
+import math
 import os
 import queue
 import shutil
@@ -82,6 +83,12 @@ _MAX_STALE_RETRIES = 3
 # with a fresh one.  ONE is enough: the continuation history is the poison,
 # so a second fresh session re-sends the same (already bounded) prompt.
 _MAX_SESSION_RESETS = 1
+# Rotate only between independent calls; retries inside one call keep their session.
+try:
+    _SESSION_TOKEN_LIMIT = int(os.environ.get("MAIN2MAIN_SESSION_TOKEN_LIMIT", "750000"))
+except ValueError:
+    _SESSION_TOKEN_LIMIT = 750000
+_SESSION_TOKEN_SIZES: dict[str, int] = {}
 _DEFAULT_MODEL = os.environ.get("MAIN2MAIN_MODEL", "deepseek/deepseek-flash")
 
 # Per-file budget for inlining error_logs content into the prompt.  Kept
@@ -325,9 +332,22 @@ class AdaptResult(BaseModel):
 
 # ── main entry point ──────────────────────────────────────────────────────────
 
+def _session_for_independent_call(session_id: str) -> str:
+    """Open a fresh session when the last completed step crossed the budget."""
+    used = _SESSION_TOKEN_SIZES.get(session_id)
+    if (_SESSION_TOKEN_LIMIT > 0 and used is not None
+            and used > _SESSION_TOKEN_LIMIT):
+        ts_print(f"[opencode] session {session_id} reached {used} context tokens "
+                 f"(limit {_SESSION_TOKEN_LIMIT}); starting a fresh session",
+                 flush=True)
+        return ""
+    return session_id
+
+
 def run_opencode_adapter(inputs: dict[str, Any],
                          session_id: str = "") -> AdaptResult:
     base_prompt, refs_loaded = _build_prompt(inputs)
+    session_id = _session_for_independent_call(session_id)
     prompt = base_prompt
     role_model = _resolve_role_model(inputs.get("role", "adapter"))
     step_dir = inputs.get("step_dir", "")
@@ -484,6 +504,7 @@ def run_opencode_review(
     output, stale_timeout + total_timeout + retry) but for review-only use.
     Returns (output_text, session_id).
     """
+    session_id = _session_for_independent_call(session_id)
     lines, _reason, sid, _rc, _api = _run_once(
         prompt, log_path, raw_path, stderr_path, session_id or None,
         model=model,
@@ -540,6 +561,38 @@ def _log_prompt(prompt: str, attempt: int, log_path: Path) -> None:
     ts = datetime.now(timezone.utc).strftime("%H:%M:%S.") + f"{datetime.now(timezone.utc).microsecond // 1000:03d}"
     with log_path.open("a", encoding="utf-8") as fh:
         fh.write(f"[{ts}] {'═'*60}\n[{ts}] {title}:\n[{ts}] {'═'*60}\n{prompt}\n[{ts}] {'═'*60}\n\n")
+
+
+def _valid_token_count(value: Any) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if value < 0 or (isinstance(value, float)
+                     and (not math.isfinite(value) or not value.is_integer())):
+        return None
+    return int(value)
+
+
+def _record_session_tokens(ev: dict[str, Any]) -> None:
+    """Remember the latest per-session context size from a step_finish event."""
+    if ev.get("type") != "step_finish":
+        return
+    session_id = ev.get("sessionID")
+    part = ev.get("part") if isinstance(ev.get("part"), dict) else {}
+    tokens = part.get("tokens") if isinstance(part.get("tokens"), dict) else {}
+    if not isinstance(session_id, str) or not session_id or not tokens:
+        return
+
+    total = _valid_token_count(tokens.get("total"))
+    if total is None:
+        cache = tokens.get("cache") if isinstance(tokens.get("cache"), dict) else {}
+        values = [_valid_token_count(value) for value in (
+            tokens.get("input"), cache.get("read", 0), cache.get("write", 0),
+            tokens.get("output"),
+        )]
+        if any(value is None for value in values):
+            return
+        total = sum(value for value in values if value is not None)
+    _SESSION_TOKEN_SIZES[session_id] = total
 
 
 def _run_once(
@@ -669,6 +722,7 @@ def _run_once(
             if ev is not None:
                 if not extracted_sid:
                     extracted_sid = ev.get("sessionID", "")
+                _record_session_tokens(ev)
                 if ev.get("type"):
                     last_event_time = time.monotonic()
                 if _is_mutation_event(ev):

@@ -105,7 +105,21 @@ class E2EHistory:
         self.probed: set[str] = set()
         self.previous: dict[str, str] = {}
         self.deferred: dict[str, str] = {}
+        self._reports: dict[str, dict] = {}
         self.probes = 0
+
+    def pending_at_gate(self, cases: list[str], limit: int) -> set[str]:
+        """Rehash the prior test and traceback sources against today's checkouts.
+
+        Never drop a whole file because a single node in it was deferred.
+        Missing evidence or a changed source requires a normal step run.
+        """
+        if (not self.deferred or len(self.deferred) > limit
+                or os.getenv("MAIN2MAIN_RUN_TESTS_REMOTE")
+                or os.getenv("MAIN2MAIN_REUSE_DEFERRED_E2E", "1") == "0"):
+            return set()
+        return {name for name in cases if "::" in name and name in self.deferred and name in self._reports
+                and _fingerprint(self._reports[name], self.ascend, self.vllm) == self.deferred[name]}
 
     def _probe(self, tests: list[str], timeouts: dict[str, int] | None) -> dict[str, str]:
         """Use detached copies of the actual kickoff pair, never reset or pip install."""
@@ -151,6 +165,8 @@ class E2EHistory:
         if not current:
             return ""
         self.previous = current
+        for name in current:
+            self._reports[name] = suites[name]
         # A full-file run followed by pytest's exact node selector still
         # describes the same failure. The fingerprint includes every node ID.
         missing = sorted(name for name in current if name not in self.probed

@@ -48,6 +48,52 @@ def test_session_budget_default_is_runaway_backstop(monkeypatch):
     assert oa._TIMEOUT_MINUTES == 60
 
 
+def test_session_token_rotation_threshold_and_disable(monkeypatch):
+    monkeypatch.delenv("MAIN2MAIN_SESSION_TOKEN_LIMIT", raising=False)
+    assert oa._SESSION_TOKEN_LIMIT == 750000
+    monkeypatch.setattr(oa, "_SESSION_TOKEN_SIZES",
+                        {"at-limit": 750000, "over-limit": 751660})
+
+    assert oa._session_for_independent_call("at-limit") == "at-limit"
+    assert oa._session_for_independent_call("over-limit") == ""
+    monkeypatch.setattr(oa, "_SESSION_TOKEN_LIMIT", 0)
+    assert oa._session_for_independent_call("over-limit") == "over-limit"
+
+
+def test_adapter_rotates_oversized_session_at_call_boundary(monkeypatch, tmp_path):
+    repo = _init_repo(tmp_path)
+    sessions = []
+    monkeypatch.setattr(oa, "_SESSION_TOKEN_SIZES", {"sess-old": 800001})
+
+    def fake_run_once(prompt, log_path, raw_path, stderr_path,
+                      session_id=None, model=None):
+        sessions.append(session_id)
+        return (["json-event"], None, "sess-new", 0, None)
+
+    monkeypatch.setattr(oa, "_run_once", fake_run_once)
+    result = oa.run_opencode_adapter(_inputs(tmp_path, repo),
+                                     session_id="sess-old")
+
+    assert sessions == [""]  # no --session is sent for the old conversation
+    assert result.session_id == "sess-new"
+
+
+def test_review_rotates_oversized_session_at_call_boundary(monkeypatch):
+    sessions = []
+    monkeypatch.setattr(oa, "_SESSION_TOKEN_SIZES", {"qa-old": 800001})
+
+    def fake_run_once(prompt, log_path, raw_path, stderr_path,
+                      session_id=None, model=None):
+        sessions.append(session_id)
+        return (["review"], None, "qa-new", 0, None)
+
+    monkeypatch.setattr(oa, "_run_once", fake_run_once)
+    result = oa.run_opencode_review("review", session_id="qa-old")
+
+    assert sessions == [None]
+    assert result == ("review", "qa-new")
+
+
 def test_total_timeout_is_final_no_retry(monkeypatch, tmp_path):
     repo = _init_repo(tmp_path)
     calls = []
@@ -65,20 +111,22 @@ def test_total_timeout_is_final_no_retry(monkeypatch, tmp_path):
 
 
 def test_stale_timeout_still_continues(monkeypatch, tmp_path):
-    # a stalled session (not a budget kill) keeps its continue-retries
+    # A stalled session keeps its continue-retries, even above the rotation
+    # threshold: proactive rotation belongs only at the next independent call.
     repo = _init_repo(tmp_path)
-    calls = []
+    sessions = []
+    monkeypatch.setattr(oa, "_SESSION_TOKEN_SIZES", {"sess-1": 800001})
 
     def fake_run_once(prompt, log_path, raw_path, stderr_path,
                       session_id=None, model=None):
-        calls.append(1)
-        if len(calls) == 1:
+        sessions.append(session_id)
+        if len(sessions) == 1:
             return (["json-event"], "stale_timeout", "sess-1", -9)
         return (["json-event"], None, "sess-1", 0)
 
     monkeypatch.setattr(oa, "_run_once", fake_run_once)
     oa.run_opencode_adapter(_inputs(tmp_path, repo))
-    assert len(calls) == 2
+    assert sessions == ["", "sess-1"]
 
 
 # --- provider rejections (run 47376794639) ---------------------------------
@@ -303,3 +351,33 @@ def test_run_once_kills_a_session_that_stops_editing(monkeypatch, tmp_path):
         "prompt", tmp_path / "opencode.log", None, None)
 
     assert reason == "no_progress_timeout"
+
+
+def test_run_once_tracks_latest_step_finish_per_session(monkeypatch, tmp_path):
+    def finish(session_id, tokens):
+        return json.dumps({"type": "step_finish", "sessionID": session_id,
+                           "part": {"tokens": tokens}}) + "\n"
+
+    proc = _FakeProc([
+        finish("a", {"total": 500, "input": 9999}),
+        finish("b", {"input": 100, "cache": {"read": 200, "write": 300},
+                     "output": 400}),
+        finish("a", {"input": 1, "cache": {"read": 2, "write": 3},
+                     "output": 4}),
+        # Invalid samples never erase the last valid size or leak across IDs.
+        finish("a", {"total": "invalid"}),
+        finish("b", {"input": "invalid", "cache": {"read": 2, "write": 3},
+                     "output": 4}),
+        json.dumps({"type": "step_finish", "part": {"tokens": {"total": 9999}}}) + "\n",
+    ])
+    proc.stdout.stop()
+    monkeypatch.setattr(
+        oa.subprocess, "run",
+        lambda *a, **k: SimpleNamespace(stdout="--auto", stderr="",
+                                        returncode=0))
+    monkeypatch.setattr(oa.subprocess, "Popen", lambda *a, **k: proc)
+    monkeypatch.setattr(oa, "_SESSION_TOKEN_SIZES", {})
+
+    oa._run_once("prompt", tmp_path / "opencode.log", None, None)
+
+    assert oa._SESSION_TOKEN_SIZES == {"a": 10, "b": 1000}

@@ -137,6 +137,10 @@ SKIP_AI_ANALYSIS=true kickoff \
 | `MAIN2MAIN_GATE_FAILURE_BACKUP` | 设为 `0` 时，门禁失败不推送 `main2main_auto_*` 备份分支 | `1` |
 | `MAIN2MAIN_PRE_CI_STATICS` | 设为 `1` 恢复每步 pre-CI 的 mypy + CPU-UT（默认 `0`：推迟到最终质量门禁，pre-CI 记为 `skipped`/`deferred`） | `0` |
 | `MAIN2MAIN_GATE_CONFIRM_FULL` | 设为 `0` 跳过"减量修复轮转绿后必须全量确认"的全量轮（跳过即接受未重跑项未验证） | `1` |
+| `MAIN2MAIN_PARALLEL_BASELINE` | 首次规划时先切到基线提交，再并行执行接口扫描和 CPU UT 基线采集。设为 `0` 恢复串行 | `1` |
+| `MAIN2MAIN_SESSION_TOKEN_LIMIT` | OpenCode 最近一次完成的步骤超过该 token 数时，下次独立调用新建会话。设为 `0` 关闭主动切换 | `750000` |
+| `MAIN2MAIN_REUSE_QA` | 同一步重试时，只有各仓库版本、差异、评审输入和已通过的 review.json 都没变化，才复用上次 QA 结果。仍执行接口风险检查 | `1` |
+| `MAIN2MAIN_REUSE_DEFERRED_E2E` | 后续步骤首轮可省去已登记到最终门禁且证据未变的本地失败套件。设为 `0` 逐步执行 | `1` |
 | `MAIN2MAIN_RELEASE_GATE` | 设为 `0` 跳过所有 release-lane 校验（pre-CI/gate 不使用 release worktree；worktree 本身仍会构建） | `1` |
 | `MAIN2MAIN_BASELINE_MAIN_AHEAD` | 设为 `0` 时，当 vllm-ascend main 的 vLLM pin 领先或等于 `main2main_baseline` 的 pin 也仍 replay baseline（默认 `1`：直接 reset 到 upstream main、从 main 的 pin 开始升级，`mode=main_ahead`，pin 相等也算领先；祖先判断在 vLLM 仓库里做，无法判定时回退 replay 并记录原因） | `1` |
 | `MAIN2MAIN_BASELINE_PR_STATE` | 设为 `0` 关闭「baseline 顶端提交所属 PR 已合入 → 直接 reset 到 upstream main」这一判据（默认 `1`：`gh api repos/<repo>/commits/<sha>/pulls` 查 merged/closed/open，`merged` 记 `mode=pr_merged` 并跳过 replay；任何 API 失败降级为 `unknown`，绝不让 rebase 因 GitHub 不可达而失败） | `1` |
@@ -180,6 +184,12 @@ SKIP_AI_ANALYSIS=true kickoff \
 ---
 
 ## 各步骤详解
+
+滚动调度会读取 vllm-ascend 的 `.github/workflows/scripts/` 和 `configs/` 中的耗时表，优先采用新版 `configs/estimated_times.yaml` 的同名记录。需要占满卡池的套件优先，其次是预计至少 900 秒的长套件，其余套件按卡数和预估时长降序调度。指定 `preserve_order` 时保留调用方顺序。
+
+依赖固定物理卡号的套件在运行时独占预留卡位。最后一个这样的套件退出后，调度器将预留卡位归还给普通套件。
+
+已延期的失败仅在 pytest 节点选择器完全一致、原始日志和摘要可读、测试文件及堆栈源码指纹均未变化时才允许复用。结果写入 `step_e2e_reused`。修复重试、修复后的全量确认和最终门禁都会照常执行。最终门禁仍须提供对应结果。
 
 ### Step 0 — baseline rebase（`Create working branch` 前置步）
 
@@ -391,6 +401,8 @@ release worktree 缺失（构建失败或 `MAIN2MAIN_RELEASE_GATE=0`）时，`ru
 ### Step 3c — `_final_quality_gate`
 
 push 前执行的质量门禁。只要本 run 完成了 ≥1 步就会执行（包括后续步骤失败的中途 run），并且**先重新 checkout 到 `last_verified_commit`**——门禁验证的是"已通过步骤的累积状态"，而不是包含损坏改动的树。在**最终累计 diff** 上复刻 CI 的三个检查（format / mypy / UT）。由于每步 pre-CI 默认已把 mypy/UT 推迟（`MAIN2MAIN_PRE_CI_STATICS=0`），**这里默认是整轮 run 唯一执行 mypy/CPU-UT 的地方**——所以失败时 `error_logs` 必须带上失败检查的完整日志（`quality_gate.json` 只有摘要），否则 adapter 无从修起。
+
+当 UT 修复改动了 `tests/ut` 下的 Python 文件，且本轮没有待复查的 mypy 错误时，下一轮在复测失败节点的同时对改动文件做 Python 3.10 增量类型检查。已有 mypy 失败时保留原复查范围。单独修复 mypy 时，若修改了断言或 `expected*` 赋值，流程会恢复该测试文件在本轮修复前的版本。减量轮通过后默认仍执行全量确认。
 
 两个预算相互独立：
 

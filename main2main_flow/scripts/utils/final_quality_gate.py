@@ -215,6 +215,7 @@ def run_final_quality_gate(
                         the whole ``tests/ut`` set).
     ``ut_release``      also run the release-lane UT batch (default True).
     ``mypy_versions``   main-tree python-version matrix (default 3.10-3.12).
+    ``mypy_targets``    edited UT files for an extra type check during UT repair.
     ``mypy_release``    also type-check against the release worktree
                         (default True).
     ``fresh_mypy``      drop mypy's incremental cache (default: True on a
@@ -267,6 +268,7 @@ def run_final_quality_gate(
     ut_release = bool(scope.get("ut_release", True))
     mypy_release = bool(scope.get("mypy_release", True))
     mypy_versions = tuple(scope.get("mypy_versions") or ()) or None
+    mypy_targets = tuple(scope.get("mypy_targets") or ()) or None
     fresh_mypy = bool(scope.get("fresh_mypy", not reduced))
 
     if reduced:
@@ -304,6 +306,7 @@ def run_final_quality_gate(
             vllm_release_path if mypy_release else None,
             fresh_cache=fresh_mypy,
             python_versions=mypy_versions,
+            targets=mypy_targets,
             release_tag=release_tag,
         )
 
@@ -584,6 +587,7 @@ def run_final_quality_gate(
             "ut_nodes": ut_nodes or [],
             "ut_release": ut_release,
             "mypy_versions": list(mypy_versions) if mypy_versions else [],
+            "mypy_targets": list(mypy_targets or ()),
             "mypy_release": mypy_release,
             "fresh_mypy": fresh_mypy,
             "note": scope.get("note", ""),

@@ -130,7 +130,8 @@ def _collect_cpu_ut_files(repo: Path) -> list[str]:
             dirs.remove("__pycache__")
         for f in sorted(fnames):
             if f.startswith("test_") and f.endswith(".py"):
-                rel = os.path.relpath(os.path.join(root, f), str(repo))
+                # Routing and skip entries use git/pytest paths on every host.
+                rel = (Path(root) / f).relative_to(repo).as_posix()
                 if skip_tests and rel in skip_tests:
                     continue
                 if npu_patterns:

@@ -1050,6 +1050,31 @@ def test_gate_reduced_scope_reruns_only_failed_ut_nodes(monkeypatch,
     assert ut_calls[1]["kwargs"].get("lanes_parallel") is False
 
 
+def test_gate_extra_mypy_targets_do_not_carry_into_certification(monkeypatch, tmp_path):
+    repo = tmp_path / "ascend"
+    _init_repo(repo)
+    calls = []
+
+    def check(*args, **kwargs):
+        if not kwargs.get("filter_sigs"):
+            calls.append(kwargs)
+        return {"violations": [], "detail": "clean"}
+
+    monkeypatch.setattr(fqg, "_check_mypy", check)
+    monkeypatch.setattr(fqg, "_check_format", lambda *a, **kw: {"violations": [], "detail": "clean"})
+    monkeypatch.setattr(fqg, "_check_ut", lambda *a, **kw: {"violations": [], "detail": "clean"})
+    gate = tmp_path / "gate"
+    scope = {"checks": ["ut", "mypy"], "mypy_targets": ["tests/ut/test_fix.py"],
+             "mypy_versions": ["3.10"]}
+    assert run_final_quality_gate(repo, tmp_path / "vllm", gate, scope=scope)[0]
+    assert calls[0]["targets"] == ("tests/ut/test_fix.py",)
+    assert calls[0]["python_versions"] == ("3.10",)
+    assert not calls[0]["fresh_cache"]
+    assert run_final_quality_gate(repo, tmp_path / "vllm", gate)[0]
+    assert calls[1]["targets"] is None and calls[1]["python_versions"] is None
+    assert calls[1]["fresh_cache"]
+
+
 def test_gate_harness_only_failure_yields_no_fix_scope(monkeypatch,
                                                        tmp_path: Path) -> None:
     """An environment-only failure must not buy 5 adapter-fix rounds."""

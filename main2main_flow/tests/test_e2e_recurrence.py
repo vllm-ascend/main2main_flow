@@ -49,6 +49,24 @@ def history(tmp_path, monkeypatch):
     return recurrence.E2EHistory(tmp_path / "asc", tmp_path / "up", "", "", tmp_path)
 
 
+def test_pending_rechecks_sources_and_requires_exact_selector(history, tmp_path, monkeypatch):
+    history.observe("s1", 0, failure(tmp_path), 1, {})
+    assert not history.pending_at_gate([CASE], 1)
+    history.deferred.update(history.previous)
+    assert history.pending_at_gate([FILE, CASE], 1) == {CASE}
+    assert not history.pending_at_gate([CASE], 0)
+    for path in (history.ascend / FRAME, history.ascend / FILE, history.vllm / UPSTREAM):
+        old = path.read_bytes()
+        path.write_bytes(b"modified")
+        assert not history.pending_at_gate([CASE], 1)
+        path.write_bytes(old)
+    monkeypatch.setenv("MAIN2MAIN_REUSE_DEFERRED_E2E", "0")
+    assert not history.pending_at_gate([CASE], 1)
+    monkeypatch.delenv("MAIN2MAIN_REUSE_DEFERRED_E2E")
+    (tmp_path / "worker.log").unlink()
+    assert not history.pending_at_gate([CASE], 1)
+
+
 def test_repeat_and_deferred_require_same_sources_and_error(history, tmp_path):
     result = failure(tmp_path)
     assert not history.observe("s1", 0, result, 1, {})

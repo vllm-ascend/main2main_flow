@@ -288,6 +288,8 @@ def _outcome(view: dict[str, Any], index: int, done: int) -> str:
     if index < done:
         if view.get("tolerated"):
             return "step e2e tolerated"
+        if view.get("reused"):
+            return "deferred cases await final gate"
         if view["status"] == "noop":
             return "shipped (no-op)"
         if view["no_progress"]:
@@ -378,7 +380,8 @@ def _render_step_details(view: dict[str, Any]) -> list[str]:
                 # A round with pre_ci but no e2e is either a no-op step (the
                 # per-step e2e is deferred to the final gate) or the
                 # zero-progress guard re-analyzing without burning a round.
-                why = ("skipped (no-op — the final gate covers this run)"
+                why = ("unchanged failures await final gate" if view.get("reused") else
+                       "skipped (no-op — the final gate covers this run)"
                        if view["status"] == "noop"
                        else "no e2e: fix changed nothing")
                 lines.append(
@@ -397,6 +400,10 @@ def _render_step_details(view: dict[str, Any]) -> list[str]:
                 f"| {_fmt_elapsed(round_data.get('elapsed_s'))} |")
         lines.append("")
 
+    if view.get("reused"):
+        lines += ["**Unchanged failures awaiting final E2E**", ""]
+        lines.extend(f"- `{name}`" for name in view["reused"])
+        lines.append("")
     if view.get("tolerated"):
         lines += ["**Failed suites deferred to the final gate**", ""]
         lines.extend(f"- `{name}`" for name in view["tolerated"])
@@ -406,7 +413,7 @@ def _render_step_details(view: dict[str, Any]) -> list[str]:
 
     lines.append(f"**core changes**{_upstream_source(view['summary'])}")
     lines.append("")
-    if view["status"] == "noop":
+    if view["status"] == "noop" and not view.get("reused"):
         lines.append("- files: — (the adapter found no vllm-ascend change to "
                      "make, so no step e2e ran)")
     else:
@@ -442,9 +449,11 @@ def render_run_summary(state: Any, pr_url: str = "",
     # The last round stays red even when the step can proceed. The final
     # gate has its own verdict, so never infer a pass from the step count.
     tolerated = status.get("step_e2e_tolerated", getattr(state, "step_e2e_tolerated", {}))
+    reused = status.get("step_e2e_reused", getattr(state, "step_e2e_reused", {}))
     reasons = status.get("step_e2e_defer_reasons", getattr(state, "step_e2e_defer_reasons", {}))
     for view in views[:done]:
         view["tolerated"] = tolerated.get(view["id"], [])
+        view["reused"] = reused.get(view["id"], [])
         view["defer_reason"] = reasons.get(view["id"])
     done_commits = sum(v["commits"] for v in views[:done])
     total_commits = plan.get("total_commits") or sum(v["commits"] for v in views)
@@ -470,7 +479,9 @@ def render_run_summary(state: Any, pr_url: str = "",
             pre_cell = ("".join(_pre_ci_glyph(view["pre_ci"].get(r, []))
                                 for r in round_numbers) or "—") \
                 if view["pre_ci"] else "—"
-            if view["status"] == "noop":
+            if view["status"] == "noop" and view.get("reused"):
+                e2e_cell = "deferred"
+            elif view["status"] == "noop":
                 e2e_cell = "skipped (no-op)"
             else:
                 e2e_cell = "".join(_round_glyph(view["rounds"][r])

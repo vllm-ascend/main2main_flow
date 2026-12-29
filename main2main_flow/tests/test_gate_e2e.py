@@ -1160,6 +1160,23 @@ def test_gate_loop_reduced_round_then_full_confirmation(monkeypatch, tmp_path):
     assert len(fixes) == 1
 
 
+def test_gate_ut_edit_types_checked_before_full_confirmation(monkeypatch, tmp_path):
+    f, calls, _ = _gate_scope_rig(monkeypatch, tmp_path, [
+        {"passed": False, "checks": _UT_FAIL, "nodes": ["tests/ut/x.py::t1"]},
+        {"passed": True}, {"passed": True},
+    ])
+    test = tmp_path / "tests/ut/x.py"
+    test.parent.mkdir(parents=True)
+    test.write_text("assert x == 1")
+    monkeypatch.setattr(f, "_gate_adapter_fix", lambda *a: test.write_text("assert x == 2"))
+    assert f._final_quality_gate()
+    assert calls[1]["checks"] == ["ut", "mypy"]
+    assert calls[1]["mypy_targets"] == ["tests/ut/x.py"]
+    assert calls[1]["ut_nodes"] == ["tests/ut/x.py::t1"]
+    assert calls[2] is None
+    assert test.read_text() == "assert x == 2"
+
+
 def test_gate_loop_confirm_full_can_be_disabled(monkeypatch, tmp_path):
     # MAIN2MAIN_GATE_CONFIRM_FULL=0 accepts the green reduced round: cheaper,
     # but the skipped checks stay unverified (explicit opt-in).

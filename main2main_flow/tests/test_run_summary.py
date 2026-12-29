@@ -165,6 +165,17 @@ def test_render_uses_state_when_final_status_is_missing(ws):
     assert "`partial` · steps **0/1**" in text
 
 
+def test_deferred_case_is_visible_even_when_no_step_suite_ran(ws):
+    _plan(ws, [_step(1, "aaaaaaaa", "bbbbbbbb")])
+    _status(ws, "completed", 1, 1)
+    _result(ws, "step-1", "adapted", ["vllm_ascend/engine.py"])
+    state = SimpleNamespace(step_e2e_reused={"step-1": ["tests/test_engine.py::test_decode"]})
+    text = rs.render_run_summary(state)
+    assert "deferred cases await final gate" in text
+    assert "tests/test_engine.py::test_decode" in text
+    assert "skipped (no-op)" not in text
+
+
 def test_render_overview_table_and_step_details(ws):
     _plan(ws, [_step(1, "aaaaaaaa", "bbbbbbbb", commits=17, lines=723),
                _step(2, "bbbbbbbb", "cccccccc", commits=41)],

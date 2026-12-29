@@ -10,7 +10,9 @@ Two schedulers (``scheduler`` param / ``MAIN2MAIN_TEST_SCHEDULER``):
     and the next fitting suite starts as soon as devices are released — no
     round barrier for idle cards to wait behind (run 34994732545's gate e2e
     spent 42 min behind five barrier rounds for ~20 min of device-time).
-    Dispatch priority is LPT (more cards, then longer estimate, first).
+    Dispatch priority keeps full-pool suites first, then promotes explicitly
+    estimated long suites, and otherwise uses LPT (more cards, then longer
+    estimate, first).
   - ``rounds``: the legacy batch scheduler — suites are packed into rounds
     and every round waits for its slowest member.
 
@@ -39,6 +41,7 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import json
+import math
 import os
 import queue
 import re
@@ -121,13 +124,18 @@ def _test_cards(test_path: str) -> int:
 
 # Default estimated time for tests not listed in the workflow timing tables.
 _DEFAULT_ESTIMATED_SECONDS = 600
+# Explicitly recorded suites at least this long dispatch before ordinary LPT.
+_LONG_SUITE_SECONDS = 900
 
-# Timing tables, oldest first.  Upstream moved ``estimated_times`` out of
-# test_config.yaml into a dedicated file; reading both keeps working across
-# the transition, and the later file wins on conflicts.
+# Timing tables, oldest first.  Upstream moved the workflow tables from
+# scripts/ to configs/ and ``estimated_times`` out of test_config.yaml into a
+# dedicated file.  Read every layout across the transitions; the new dedicated
+# table is last so it wins on conflicts.
 _ESTIMATED_TIMES_FILES = (
     ".github/workflows/scripts/test_config.yaml",
     ".github/workflows/scripts/estimated_times.yaml",
+    ".github/workflows/configs/test_config.yaml",
+    ".github/workflows/configs/estimated_times.yaml",
 )
 
 # After a timeout/hang SIGKILL, how long to wait for the stdout pipe to
@@ -136,13 +144,24 @@ _ESTIMATED_TIMES_FILES = (
 _KILL_GRACE_S = 15
 
 
+def _positive_seconds(value: object) -> int | None:
+    """Normalize a timing-table value, rejecting booleans and bad numbers."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if ((isinstance(value, float) and not math.isfinite(value))
+            or value <= 0):
+        return None
+    seconds = int(value)
+    return seconds if seconds > 0 else None
+
+
 def _load_estimated_times(ascend_path: Path) -> dict[str, int]:
     """Load ``estimated_times`` from vllm-ascend's workflow timing tables.
 
-    Upstream moved the table from ``test_config.yaml`` into a dedicated
-    ``estimated_times.yaml`` (file-level only).  Read both in order; a
-    missing or corrupt file never discards entries from the other, and
-    the dedicated table wins on conflicting keys.
+    Upstream moved the tables from ``scripts/`` to ``configs/`` and the
+    estimates from ``test_config.yaml`` into a dedicated file.  Read all four
+    paths in order; a missing or corrupt file never discards entries from the
+    others, and the new dedicated table wins on conflicting keys.
 
     Returns a dict mapping test path → seconds.  Node-level entries
     (``file::node``) take priority over file-level entries via
@@ -166,15 +185,26 @@ def _load_estimated_times(ascend_path: Path) -> dict[str, int]:
         # dict doc.
         for doc in docs:
             raw = doc.get("estimated_times", {}) if isinstance(doc, dict) else {}
-            for k, v in (raw or {}).items():
-                if isinstance(v, (int, float)):
-                    times[k] = int(v)
+            if not isinstance(raw, dict):
+                continue
+            for k, v in raw.items():
+                seconds = _positive_seconds(v)
+                if seconds is not None:
+                    times[k] = seconds
     return times
+
+
+def _explicit_time(test: str, times: dict[str, int]) -> int | None:
+    """Return a valid explicit node/file estimate, or None when unlisted."""
+    node_time = _positive_seconds(times.get(test))
+    if node_time is not None:
+        return node_time
+    return _positive_seconds(times.get(test.split("::")[0]))
 
 
 def _lookup_time(test: str, times: dict[str, int]) -> int:
     """Return the estimated seconds for *test*, with node-level priority."""
-    return times.get(test) or times.get(test.split("::")[0]) or _DEFAULT_ESTIMATED_SECONDS
+    return _explicit_time(test, times) or _DEFAULT_ESTIMATED_SECONDS
 
 
 _DEVICE_OVERRIDE_PATTERNS = re.compile(
@@ -397,7 +427,8 @@ class _RollingAllocator:
       usable-pool sequence (complete dual-die pairs), mirroring
       ``_assign_devices``' odd-offset skip;
     - device-overriders hardcode physical devices 0..N-1, so the first
-      max-overrider-need positions of the pool are RESERVED — no other
+      max-overrider-need positions of the pool are RESERVED until the
+      last overrider finishes. During that interval no other
       suite may occupy them and an overrider only launches when its exact
       hardcoded window is free.  Two overriders therefore serialize
       naturally (both need position 0), matching "one per round".
@@ -435,23 +466,42 @@ class _RollingAllocator:
     def release(self, window: list[int]) -> None:
         self._free.update(window)
 
+    def release_reservation(self) -> None:
+        """All hardcoded-device suites have exited. Keep live allocations."""
+        self._reserved.clear()
+
     def busy_cards(self) -> int:
         return len(self.pool) - len(self._free)
 
 
 def _rolling_priority(tests: list[str], est_times: dict[str, int],
-                      preserve_order: bool) -> list[str]:
+                      preserve_order: bool,
+                      capacity: int | None = None) -> list[str]:
     """Dispatch priority for the rolling executor.
 
-    LPT (more cards, then longer estimate, first) shortens the makespan —
-    the giants claim their cards before the small suites fill the pool
-    behind them.  ``preserve_order`` hands the caller's sequence through
-    untouched (same contract as the rounds scheduler).
+    When *capacity* is known, suites needing the whole pool stay first so
+    smaller work cannot delay them.  Explicitly estimated suites of at least
+    900 seconds follow, longest first: this keeps a long one-card suite from
+    waiting behind every multi-card suite.  Everything else uses LPT (more
+    cards, then longer estimate, first).  ``preserve_order`` hands the caller's
+    sequence through untouched (same contract as the rounds scheduler).
     """
     if preserve_order:
         return list(tests)
-    return sorted(tests, key=lambda t: (-_test_cards(t),
-                                        -_lookup_time(t, est_times), t))
+
+    def priority(test: str) -> tuple[int, int, int, int, str]:
+        cards = _test_cards(test)
+        explicit = _explicit_time(test, est_times)
+        estimate = explicit or _DEFAULT_ESTIMATED_SECONDS
+        full_pool = capacity is not None and cards >= capacity
+        long_suite = explicit is not None and explicit >= _LONG_SUITE_SECONDS
+        group = 0 if full_pool else 1 if long_suite else 2
+        # Full-pool and promoted long suites use duration first; the ordinary
+        # tier retains the original card-first LPT ordering.
+        return (group, -estimate if group < 2 else 0,
+                -cards, -estimate, test)
+
+    return sorted(tests, key=priority)
 
 
 def _print_suite_result(r: dict) -> None:
@@ -490,9 +540,12 @@ def _execute_rolling(
     rounds loop).  Returns ``(results, launch_records, peak_concurrent_cards)``
     with results in completion order.
     """
+    overriders = set(tests).intersection(overriders)
+    overrides_left = sum(test in overriders for test in tests)
     allocator = _RollingAllocator(pool, pair_aligned=pair_aligned,
                                   overriders=overriders)
-    pending = _rolling_priority(tests, est_times, preserve_order)
+    pending = _rolling_priority(tests, est_times, preserve_order,
+                                capacity=capacity)
     results: list[dict] = []
     launches: list[dict] = []
     launch_no = 0
@@ -542,6 +595,10 @@ def _execute_rolling(
             for fut in done:
                 test, devices = running.pop(fut)
                 allocator.release(devices)
+                if test in overriders:
+                    overrides_left -= 1
+                    if not overrides_left:
+                        allocator.release_reservation()
                 file_key = _test_file_key(test)
                 remaining = running_files.get(file_key, 0) - 1
                 if remaining > 0:
@@ -1966,7 +2023,8 @@ def run_tests(
     if use_rolling:
         # Rolling dispatch needs no precomputed rounds — print the priority
         # list (launch order) instead of a round plan.
-        priority = _rolling_priority(test_files, est_times, preserve_order)
+        priority = _rolling_priority(test_files, est_times, preserve_order,
+                                     capacity=capacity)
         ts_print(f"Schedule (rolling dispatch, {len(priority)} suite(s), "
                  f"total cards: {capacity}):")
         for t in priority:

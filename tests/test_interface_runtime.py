@@ -168,12 +168,18 @@ class RuntimeTests(unittest.TestCase):
             patch.dict(os.environ, {"MAIN2MAIN_INTERFACE_REPORT": str(self.root / "missing.md")}),
             patch(
                 "main2main_flow.flow.subprocess.run",
-                return_value=subprocess.CompletedProcess([], 0, stdout="adaptation diff"),
+                return_value=subprocess.CompletedProcess([], 0, stdout=b"adaptation diff"),
             ),
+            patch("main2main_flow.flow.run_git",
+                  side_effect=lambda path, cmd, *args: "abc" if cmd == "rev-parse" else ""),
+            patch("main2main_flow.flow.run_git_bytes", return_value=b"adaptation diff"),
             patch("main2main_flow.flow.run_opencode_review", side_effect=review) as qa,
         ):
             for retry in range(3):
                 flow.state.retry_count = retry
+                if retry == 2:
+                    with (step_dir / "step_summary.md").open("a", encoding="utf-8") as summary:
+                        summary.write("New evidence for review.\n")
                 self.assertEqual(
                     flow._run_adapter_qa(
                         ascend_path=str(self.down),
@@ -181,10 +187,11 @@ class RuntimeTests(unittest.TestCase):
                         step_id="step-1",
                         step_dir=str(step_dir),
                         release_tag="0.1.0",
+                        qa_session_id="qa-session" if retry else "",
                     ),
-                    ([], "qa-session"),
+                    ([], [], "qa-session"),
                 )
-            self.assertEqual(qa.call_count, 3)
+                self.assertEqual(qa.call_count, 1 if retry < 2 else 2)
         self.assertTrue(all(flow.state.interface_report in prompt for prompt in prompts))
 
     def test_no_change_skips_scan(self):

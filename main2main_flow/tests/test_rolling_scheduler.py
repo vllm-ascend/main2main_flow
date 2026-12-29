@@ -3,12 +3,13 @@ from __future__ import annotations
 
 import threading
 import time
+from pathlib import Path
 
-import pytest
 
 from main2main_flow.scripts.utils.run_tests import (
     _RollingAllocator,
     _execute_rolling,
+    _load_estimated_times,
     _rolling_priority,
 )
 
@@ -34,6 +35,84 @@ def _result(test: str) -> dict:
     return {"test": test, "run_suite_exit_code": 0, "ci_result": "passed",
             "code_bugs_count": 0, "env_flakes_count": 0,
             "log_path": "/nonexistent", "summary_path": "/nonexistent"}
+
+
+def _write_timing_table(repo: Path, rel: str, text: str) -> None:
+    path = repo / ".github" / "workflows" / rel
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+
+
+# ---- estimated-times loader -------------------------------------------------
+
+def test_estimated_times_reads_old_and_new_layouts(tmp_path: Path):
+    tables = {
+        "scripts/test_config.yaml": """\
+estimated_times:
+  old_config: 30
+  shared: 60
+  new_config_beats_old_dedicated: 10
+""",
+        "scripts/estimated_times.yaml": """\
+estimated_times:
+  old_dedicated: 90
+  shared: 120
+  new_config_beats_old_dedicated: 120
+""",
+        "configs/test_config.yaml": """\
+estimated_times:
+  new_config: 150
+  shared: 180
+  new_config_beats_old_dedicated: 180
+""",
+        "configs/estimated_times.yaml": """\
+estimated_times:
+  new_dedicated: 1080
+  shared: 1200
+""",
+    }
+    for rel, text in tables.items():
+        _write_timing_table(tmp_path, rel, text)
+
+    assert _load_estimated_times(tmp_path) == {
+        "old_config": 30,
+        "old_dedicated": 90,
+        "new_config": 150,
+        "new_dedicated": 1080,
+        "shared": 1200,
+        "new_config_beats_old_dedicated": 180,
+    }
+
+
+def test_estimated_times_ignores_malformed_and_nonpositive_values(
+        tmp_path: Path):
+    _write_timing_table(tmp_path, "scripts/test_config.yaml", """\
+estimated_times:
+  kept: 60
+  shared: 600
+""")
+    _write_timing_table(tmp_path, "scripts/estimated_times.yaml",
+                        "estimated_times: [unclosed\n")
+    _write_timing_table(tmp_path, "configs/test_config.yaml",
+                        "estimated_times: not-a-mapping\n")
+    _write_timing_table(tmp_path, "configs/estimated_times.yaml", """\
+estimated_times:
+  valid: 900
+  zero: 0
+  negative: -10
+  text: fast
+  null_value: null
+  boolean: true
+  not_finite: .nan
+  infinite: .inf
+  shared: 0
+""")
+
+    assert _load_estimated_times(tmp_path) == {
+        "kept": 60,
+        "shared": 600,
+        "valid": 900,
+    }
 
 
 class _FakeSuite:
@@ -144,7 +223,42 @@ def test_priority_is_lpt_unless_preserve_order():
     assert _rolling_priority(tests, est, preserve_order=True) == tests
 
 
+def test_priority_promotes_explicit_long_suites_by_duration():
+    one_long, two_long = _t(1), _t(2)
+    four_ordinary, one_ordinary = _t(4), _t(1, 1)
+    tests = [four_ordinary, one_ordinary, two_long, one_long]
+    est = {one_long: 1080, two_long: 900, four_ordinary: 899}
+
+    assert _rolling_priority(tests, est, preserve_order=False) == [
+        one_long, two_long, four_ordinary, one_ordinary]
+
+
+def test_priority_keeps_full_pool_first_when_capacity_is_known():
+    one_long, two_ordinary, full_pool = _t(1), _t(2), _t(4)
+    tests = [one_long, two_ordinary, full_pool]
+    est = {one_long: 1080, two_ordinary: 60, full_pool: 30}
+
+    assert _rolling_priority(tests, est, preserve_order=False) == [
+        one_long, full_pool, two_ordinary]
+    assert _rolling_priority(tests, est, preserve_order=False,
+                             capacity=4) == [full_pool, one_long, two_ordinary]
+    assert _rolling_priority(tests, est, preserve_order=True,
+                             capacity=4) == tests
+
+
 # ---- _execute_rolling -------------------------------------------------------
+
+def test_execute_rolling_dispatches_full_pool_before_long_one_card():
+    one_long, full_pool = _t(1), _t(4)
+    fake = _FakeSuite([one_long, full_pool])
+
+    _, launches, _ = _execute_rolling(
+        [one_long, full_pool], capacity=4, pool=list(range(4)),
+        est_times={one_long: 1080, full_pool: 30}, overriders=set(),
+        pair_aligned=False, preserve_order=False, launch=fake)
+
+    assert [record["test"] for record in launches] == [full_pool, one_long]
+
 
 def test_every_suite_runs_exactly_once_and_cards_respected():
     tests = [_t(4), _t(4, 1), _t(2), _t(2, 1)] + [_t(1, i) for i in range(6)]
@@ -153,7 +267,7 @@ def test_every_suite_runs_exactly_once_and_cards_respected():
         tests, capacity=16, pool=_POOL16, est_times={}, overriders=set(),
         pair_aligned=False, preserve_order=False, launch=fake)
     assert sorted(r["test"] for r in results) == sorted(tests)
-    assert [l["launch"] for l in launches] == list(range(1, len(tests) + 1))
+    assert [item["launch"] for item in launches] == list(range(1, len(tests) + 1))
     assert peak == fake.peak <= 16
 
 
@@ -183,6 +297,18 @@ def test_overrider_coexists_with_one_card_suite_on_its_own_window():
     assert fake.devices[overrider] == [0, 1, 2, 3]
     assert not set(fake.devices[mate]) & {0, 1, 2, 3}
     assert {r["test"] for r in results} == {overrider, mate}
+
+
+def test_reserved_window_rejoins_pool_after_last_overrider():
+    first, second, full = _t(2), _t(2, 1), _t(4)
+    fake = _FakeSuite([first, second, full])
+    _, launches, _ = _execute_rolling(
+        [first, full, second], capacity=4, pool=list(range(4)), est_times={},
+        overriders={first, second}, pair_aligned=True, preserve_order=True, launch=fake)
+    assert [item["test"] for item in launches] == [first, second, full]
+    assert fake.devices[first] == fake.devices[second] == [0, 1]
+    assert fake.devices[full] == [0, 1, 2, 3]
+    assert fake.finished[second] <= fake.started[full]
 
 
 def test_two_overriders_serialize():

@@ -8,6 +8,7 @@ import subprocess
 import sys
 import time
 import traceback
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 from typing import Literal
@@ -60,6 +61,7 @@ from main2main_flow.scripts.utils.extended_e2e import (
 from main2main_flow.scripts.utils.commit_ref import run_update
 from main2main_flow.scripts.utils.final_quality_gate import (
     failed_scope_from, run_final_quality_gate)
+from main2main_flow.scripts.utils.gate_test_edits import check_ut_edits, snapshot_ut
 from main2main_flow.scripts.utils.ut_check import compute_base_ut_baseline
 from main2main_flow.scripts.utils.utils import (
     UpgradeCompleted, UpgradeFailed, UpgradePartial,
@@ -867,6 +869,7 @@ class Main2MainState(BaseModel):
     # when a subsequent step passed or the extended set excludes them.
     step_e2e_tolerated: dict[str, list[str]] = {}
     step_e2e_environment: dict[str, list[str]] = {}
+    step_e2e_reused: dict[str, list[str]] = {}
     step_e2e_defer_reasons: dict[str, str] = {}
 
     # Set by _ai_analysis: True if the adapter's analysis found the step
@@ -903,6 +906,7 @@ class Main2MainFlow:
         self.state = Main2MainState(**kwargs)
         self._kickoff_ascend_ref = ""
         self._e2e_history: E2EHistory | None = None
+        self._qa_pass: tuple[str, bytes] | None = None
         # Set by _final_quality_gate on failure: {kind, detail,
         # failed_checks, failed_ut_nodes}.  Empty when the gate passed.
         self._gate_failure: dict = {}
@@ -1043,10 +1047,11 @@ class Main2MainFlow:
         # in the tree would otherwise kill the whole QA round with
         # UnicodeDecodeError).  This is the "is anything committed" probe
         # plus a prompt snippet, never a patch on disk.
-        diff = subprocess.run(
+        diff_result = subprocess.run(
             ["git", "diff", "HEAD"], cwd=ascend_path,
             capture_output=True,
-        ).stdout.decode("utf-8", "replace").strip()
+        )
+        diff = diff_result.stdout.decode("utf-8", "replace").strip()
         if read_only_interface_review and diff:
             return ["interface-handoff: read-only gray review requires a committed, unchanged fixture"], [], qa_session_id
         handoff_warnings: list[str] = []
@@ -1132,28 +1137,62 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
 
         model = os.environ.get("MAIN2MAIN_MODEL_REVIEW") or os.environ.get("MAIN2MAIN_MODEL", "deepseek/deepseek-flash")
 
-        ts_print(f"[adapter-qa] {step_id}: running review (model={model}, diff={len(diff)} bytes) ...")
-        qa_log = Path(step_dir) / "opencode_qa.log"
-        qa_raw = Path(step_dir) / "opencode_qa_raw.jsonl"
-        qa_stderr = Path(step_dir) / "opencode_qa_stderr.log"
-        # A failed/no-output call must never reuse the preceding review verdict.
-        Path(review_path).unlink(missing_ok=True)
-        output_text, new_session_id = run_opencode_review(
-            prompt, log_path=qa_log, raw_path=qa_raw, stderr_path=qa_stderr,
-            session_id=qa_session_id, model=model,
-        )
-        if not output_text.strip():
-            ts_print(f"[adapter-qa] {step_id}: opencode produced no output")
-            return ["critic: opencode produced no output"], [], new_session_id
-
+        # A no-progress retry can present the exact same review a second
+        # time. Only reuse this process's last clean verdict and still
+        # revalidate the interface gate below. Never trust a stale disk file.
         review_json = Path(review_path)
+        previous, self._qa_pass = self._qa_pass, None
+        key = ""
+        reuse_review = False
+        if (not read_only_interface_review and not handoff_warnings
+                and diff_result.returncode == 0 and diff
+                and os.getenv("MAIN2MAIN_REUSE_QA", "1") != "0"):
+            try:
+                inputs = [step_id, model, prompt, lessons, interface_gate_mode(),
+                          report.sha256 if report else "", repr(assessment),
+                          hashlib.sha256(diff_result.stdout).hexdigest()]
+                for path in (ascend_path, vllm_path, vllm_release_path):
+                    if path:
+                        inputs.append(run_git(path, "rev-parse", "HEAD").strip())
+                        inputs.append(hashlib.sha256(run_git_bytes(
+                            path, "diff", "--binary", "HEAD")).hexdigest())
+                        if run_git(path, "ls-files", "--others", "--exclude-standard").strip():
+                            raise ValueError("untracked files")
+                for path in (Path(step_dir) / EACH_STEP_SUMMARY_FILE,
+                             Path(upstream_patch_path) if upstream_patch_path else None):
+                    inputs.append(hashlib.sha256(path.read_bytes()).hexdigest()
+                                  if path and path.exists() else "")
+                key = hashlib.sha256(json.dumps(inputs).encode()).hexdigest()
+                reuse_review = bool(previous and previous[0] == key
+                                    and review_json.read_bytes() == previous[1])
+            except (OSError, ValueError, subprocess.CalledProcessError):
+                key = ""
+        if reuse_review:
+            ts_print(f"[adapter-qa] {step_id}: reusing identical passing review")
+            new_session_id = qa_session_id
+        else:
+            ts_print(f"[adapter-qa] {step_id}: running review (model={model}, diff={len(diff)} bytes) ...")
+            # A failed/no-output call must never reuse the preceding review verdict.
+            review_json.unlink(missing_ok=True)
+            output_text, new_session_id = run_opencode_review(
+                prompt, log_path=Path(step_dir) / "opencode_qa.log",
+                raw_path=Path(step_dir) / "opencode_qa_raw.jsonl",
+                stderr_path=Path(step_dir) / "opencode_qa_stderr.log",
+                session_id=qa_session_id, model=model,
+            )
+            if not output_text.strip():
+                ts_print(f"[adapter-qa] {step_id}: opencode produced no output")
+                return ["critic: opencode produced no output"], [], new_session_id
+
         if review_json.exists():
             try:
-                review = json.loads(review_json.read_text(encoding="utf-8"))
+                review_bytes = review_json.read_bytes()
+                review = json.loads(review_bytes)
                 if report is not None and report.roots:
                     try:
                         validate_review(review, report, step_id, assessment=assessment)
                     except (ValueError, TypeError, AttributeError) as exc:
+                        key = ""
                         warn_handoff(f"QA extra interface fields: {exc}. Using the original verdict/issues policy.")
                         record_gate_candidate(step_dir, f"QA interface review invalid: {exc}")
                 verdict = review.get("verdict", "")
@@ -1190,6 +1229,8 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
                         ts_print(f"[adapter-qa] {step_id}: pass blocked by interface gate "
                                  f"({len(enforce_blocks)} risk root(s) decided no_change)")
                         return enforce_blocks, [], new_session_id
+                    if key:
+                        self._qa_pass = (key, review_bytes)
                     ts_print(f"[adapter-qa] {step_id}: pass")
                     return [], [], new_session_id
                 ts_print(f"[adapter-qa] {step_id}: fail — {len(runtime_issues)} "
@@ -1427,6 +1468,8 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
                 status_json["step_e2e_defer_reasons"] = self.state.step_e2e_defer_reasons
             if self.state.step_e2e_environment:
                 status_json["step_e2e_environment"] = self.state.step_e2e_environment
+            if self.state.step_e2e_reused:
+                status_json["step_e2e_reused"] = self.state.step_e2e_reused
             WORKSPACE_DIR.mkdir(parents=True, exist_ok=True)
             (WORKSPACE_DIR / FINAL_STATUS_FILE).write_text(
                 json.dumps(status_json, indent=2, ensure_ascii=False) + "\n",
@@ -1866,9 +1909,28 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
         if not has_commit:
             return HasNoCommit
 
-        # The existing kickoff job owns detection too. This is deliberately
-        # outside adaptation/QA retry loops and uses the exact detected range.
-        self._scan_interface_report(vllm_path, vllm_ascend_path)
+        # The scanner clones the two explicit SHAs and verifies live HEADs
+        # before and after scanning. Finish checkout before either reader
+        # starts, and join both before the first adaptation can move HEAD.
+        kickoff = self.state.current_step == 0 and self.state.retry_count == 0
+        parallel = kickoff and os.getenv("MAIN2MAIN_PARALLEL_BASELINE", "1") != "0"
+        if parallel:
+            try:
+                run_git(vllm_path, "checkout", self.state.base_commit)
+            except Exception as exc:
+                ts_print(f"[analyze] early base checkout failed, using serial path: {exc}")
+                parallel = False
+        if parallel:
+            ts_print("[analyze] running interface scan and base CPU UT concurrently")
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                baseline = pool.submit(compute_base_ut_baseline, vllm_ascend_path, vllm_path)
+                self._scan_interface_report(vllm_path, vllm_ascend_path)
+                try:
+                    baseline.result()
+                except Exception as exc:
+                    ts_print(f"[analyze] base-tree UT baseline snapshot failed: {exc}")
+        else:
+            self._scan_interface_report(vllm_path, vllm_ascend_path)
 
         # generate steps.json in workspace
         plan = run_plan(vllm_path, result["base_commit"], result["target_commit"],
@@ -1913,10 +1975,11 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
         # at the true kickoff (no step completed, first attempt) is the
         # pairing vllm@base + ascend@kickoff — later, the tree belongs to
         # the steps in flight and must not be repositioned.
-        if self.state.current_step == 0 and self.state.retry_count == 0:
+        if kickoff:
             try:
-                run_git(vllm_path, "checkout", self.state.base_commit)
-                compute_base_ut_baseline(vllm_ascend_path, vllm_path)
+                if not parallel:
+                    run_git(vllm_path, "checkout", self.state.base_commit)
+                    compute_base_ut_baseline(vllm_ascend_path, vllm_path)
                 compute_base_broken_imports(
                     vllm_ascend_path, vllm_path,
                     self.state.vllm_release_path or None)
@@ -2655,7 +2718,12 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
                     ts_print(f"[final_quality_gate] opencode attempt "
                              f"{gate_fix_attempts}, role={role}")
                     pre_fix_sha = self._working_tree_diff_sha(ascend_path)
+                    checks = set(next_scope["checks"])
+                    inspect_ut = checks == {"mypy"} or ("ut" in checks and "mypy" not in checks)
+                    before_ut = snapshot_ut(Path(ascend_path)) if inspect_ut else None
                     adapt = self._gate_adapter_fix(role, error_logs, gate_dir)
+                    if before_ut is not None:
+                        check_ut_edits(Path(ascend_path), before_ut, next_scope)
                     # Only a fatal whose tree did not move is "never ran"; an
                     # adapter that edited files before the API rejection did
                     # work, and that work must be re-verified normally.
@@ -3107,6 +3175,7 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
             if deferred:
                 result_out["step_e2e_tolerated"] = self.state.step_e2e_tolerated
                 result_out["step_e2e_environment"] = self.state.step_e2e_environment
+                result_out["step_e2e_reused"] = self.state.step_e2e_reused
                 ts_print(f"[gate_e2e] rechecking {len(deferred)} deferred "
                          f"step suite(s): {', '.join(sorted(deferred))}")
             result_out.update({
@@ -4693,6 +4762,19 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
             ts_print(f"[run_e2e_test] {step_id}: fix round re-runs only the "
                      f"{len(reuse)} case(s) the previous round failed")
         test_cases = reuse if reduced else _resolve_test_cases()
+        # Only suppress exact selectors already owed to the gate. A fix
+        # retry and its full confirmation still exercise the changed tree.
+        if test_cases and self.state.retry_count == 0 and self._e2e_history:
+            held = self._e2e_history.pending_at_gate(
+                test_cases, _gate_e2e_tolerance_limit()).intersection(self.state.deferred_e2e_cases)
+            if held:
+                self.state.step_e2e_reused[step_id] = sorted(held)
+                ts_print(f"[run_e2e_test] {step_id}: unchanged failure evidence, "
+                         f"retaining for final gate: {sorted(held)}")
+                test_cases = [case for case in test_cases if case not in held]
+                if not test_cases:
+                    self.state.last_step_e2e_passed = False
+                    return True
 
         ts_print(f"The adaptation patch is at: {self.state.cur_patch_path}")
         result = self._run_e2e_cases(step_id, test_cases)
@@ -5430,6 +5512,8 @@ DIFF:\n{diff_snippet}\nVERDICT (JSON only):"""
             status_json["step_e2e_defer_reasons"] = self.state.step_e2e_defer_reasons
         if self.state.step_e2e_environment:
             status_json["step_e2e_environment"] = self.state.step_e2e_environment
+        if self.state.step_e2e_reused:
+            status_json["step_e2e_reused"] = self.state.step_e2e_reused
         (WORKSPACE_DIR / FINAL_STATUS_FILE).write_text(
             json.dumps(status_json, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
         )
