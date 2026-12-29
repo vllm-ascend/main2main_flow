@@ -1207,3 +1207,55 @@ def test_gate_loop_legacy_fallback_when_disabled(monkeypatch, tmp_path):
     assert f._final_quality_gate() is True
     assert len(legacy_calls) == 1
     assert wide_calls == []
+
+
+def test_collection_error_from_repo_internal_tools_module_enters_fix_round(
+        monkeypatch, tmp_path):
+    # Run 51880470548 shape: a suite died while collecting with
+    # `No module named 'tools.send_mm_request'` and pytest exited 2 instead
+    # of 4.  Neither the exit-4 rule nor the tolerance covered it: the gate
+    # recorded `invalid test run or incomplete summary` -> `error` -> the run
+    # shipped no PR.  The import path is in our own tree, so it is adaptation
+    # work and must reach the adapter.
+    f = _gate_e2e_flow(monkeypatch, tmp_path)
+    log = tmp_path / "case_a.log"
+    log.write_text(
+        "ERROR collecting tests/e2e/two_card/test_disaggregated_encoder.py\n"
+        "E   ModuleNotFoundError: No module named 'tools.send_mm_request'\n",
+        encoding="utf-8")
+    broken = {"ci_result": "failed", "run_suite_exit_code": 2,
+              "log_path": str(log), "summary_path": ""}
+    passed = {"ci_result": "passed", "run_suite_exit_code": 0,
+              "log_path": "", "summary_path": ""}
+    calls = _script_run_tests(monkeypatch, f, [
+        _rt_result({CASE_A: broken}),   # round 1
+        _rt_result({CASE_A: broken}),   # same-tree flake re-run
+        _rt_result({CASE_A: passed})])  # after the fix round
+    payloads = _capture_adapter(monkeypatch, f)
+    _triage(monkeypatch, f, ["tests/e2e/two_card/test_disaggregated_encoder.py"])
+    monkeypatch.setattr(flow_mod, "build_test_errors_detail",
+                        lambda *a, **k: Path("/tmp/detail.txt"))
+    monkeypatch.setenv("MAIN2MAIN_EXTENDED_FIX_ROUNDS", "1")
+    out = f._run_gate_e2e(tmp_path / "quality_gate")
+    assert out["status"] == "passed"
+    assert out["import_blocked"] == [CASE_A]
+    assert len(payloads) == 1
+    assert calls[2]["test_cases"] == [CASE_A]
+
+
+def test_exit_two_without_import_cause_is_not_import_blocked(
+        monkeypatch, tmp_path):
+    # Exit 2 on its own (a usage/config error, an interrupted run) is not an
+    # import we can move: it must keep the old conservative behaviour.
+    f = _gate_e2e_flow(monkeypatch, tmp_path)
+    log = tmp_path / "case_a.log"
+    log.write_text("ERROR: usage: pytest [options]\n", encoding="utf-8")
+    broken = {"ci_result": "failed", "run_suite_exit_code": 2,
+              "log_path": str(log), "summary_path": ""}
+    _script_run_tests(monkeypatch, f, [_rt_result({CASE_A: broken})])
+    _capture_adapter(monkeypatch, f)
+    _triage(monkeypatch, f, ["tests/e2e/two_card/test_a.py"])
+    monkeypatch.setenv("MAIN2MAIN_EXTENDED_FIX_ROUNDS", "1")
+    out = f._run_gate_e2e(tmp_path / "quality_gate")
+    assert not out.get("import_blocked")
+    assert out["status"] == "error"

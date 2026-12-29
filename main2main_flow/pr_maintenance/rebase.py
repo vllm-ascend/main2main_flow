@@ -60,6 +60,11 @@ def rebase_pr_branch(workspace: Path, upstream_sha: str) -> dict:
         upstream_sha=upstream_sha,
         strict=True,
         allow_ai=True,
+        # Keep the PR branch's commit history: this path protects the
+        # adaptation commit and reviewers follow it round by round.  The
+        # pre-replay squash only exists for the daily baseline, where the
+        # chain is a leftover after the PR merged.
+        squash=False,
         max_rounds=REBASE_MAX_ROUNDS,
         max_minutes=REBASE_MAX_MINUTES,
         workspace_dir=str(workspace.parent / "rebase-artifacts"),

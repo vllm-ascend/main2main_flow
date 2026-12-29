@@ -28,6 +28,30 @@ start from upstream main, even when the baseline was already rebased onto main
 (run #348).  ``MAIN2MAIN_BASELINE_MAIN_AHEAD=0`` restores the replay
 unconditionally.
 
+Two more decisions run before the replay, both learned from run 52343353979
+(2026-12-28, the 01:00 run that died in four minutes with no adaptation at
+all):
+
+* **Has the baseline's PR already landed?**  ``gh api
+  repos/<repo>/commits/<baseline>/pulls`` says merged/closed/open.  A merged
+  PR means main holds the squashed equivalent, so replaying the chain can
+  only re-open the same files — the branch is reset to main
+  (``mode=pr_merged``).  This is decisive: no pin inference, no conflict
+  resolution, no dependence on the adapter.  ``MAIN2MAIN_BASELINE_PR_STATE=0``
+  disables it, and any API failure degrades to ``unknown`` so a rebase can
+  never fail because GitHub was unreachable.
+* **Collapse the chain into one replay commit.**  Review-feedback and CI-fix
+  rounds leave N commits editing the same handful of files; replaying them
+  one by one spends one adapter round per commit and the budget (default 3)
+  is gone on the same files.  ``_squash_for_single_replay`` rewrites
+  ``upstream..head`` as one commit on the merge base, so each file conflicts
+  once.  ``MAIN2MAIN_BASELINE_SQUASH=0`` disables it.
+
+The pin comparison also auto-detects ``<workspace>/vllm-upstream`` when the
+caller passes neither *vllm_path* nor *workspace_dir* — that is the
+workflow's ``Create working branch`` pre-step, which otherwise replays the
+baseline and only lets the flow take the ``main_ahead`` decision later.
+
 This module deliberately does not import ``opencode_adapter`` at module
 level: the adapter import exits the process when the ``opencode`` binary is
 missing, and the deterministic rebase fast path must keep working without it.
@@ -70,6 +94,18 @@ PIN_FILES = (
 _ALLOWED_GITHUB_FILES = frozenset(PIN_FILES)
 _CONFLICT_MARKER_RE = re.compile(r"^(?:<{7} |={7}$|>{7} )", re.M)
 
+# The fork's ``main2main_baseline`` branch keeps the previous run's whole
+# commit chain: the sync commit plus every review-feedback / CI-fix round the
+# PR needed.  Once that PR is merged, main carries the same content in ONE
+# squashed commit, so replaying the chain conflicts on each of those commits
+# again (squash merges are invisible to git's ancestry).  Run 52343353979
+# (2026-12-28) replayed 5 commits that all touched
+# ``vllm_ascend/ops/gdn_checkpoint.py`` and its two UT files; rounds 1/2/3
+# went to commits 2/3/4 of the *same* files, the budget ran out, and the job
+# died inside ``Create working branch`` — the flow step itself never ran (0
+# seconds), so there was no adaptation and no PR.
+_DEFAULT_REPO = "vllm-project/vllm-ascend"
+
 
 @dataclass
 class RebaseResult:
@@ -85,11 +121,17 @@ class RebaseResult:
     already based on upstream; only reached when main's pin is behind the
     baseline's or the pin comparison is unavailable — identical pins are
     decided as ``main_ahead`` first), ``clean`` (replayed without conflicts),
-    ``adapter`` (conflicts resolved by the adapter), ``main_ahead`` /
-    ``fully_upstreamed`` (fresh mode, not an error), ``exhausted`` /
-    ``guard_failed`` / ``adapter_unavailable`` / ``timeout`` (resolution
-    failed; ``ok=True`` only when strict is off and the branch was reset to
-    upstream), and ``error`` (the rebase never started).
+    ``adapter`` (conflicts resolved by the adapter), ``pr_merged`` /
+    ``pr_closed`` / ``main_ahead`` / ``fully_upstreamed`` (fresh mode, not an
+    error), ``exhausted`` / ``guard_failed`` / ``adapter_unavailable`` /
+    ``timeout`` (resolution failed; ``ok=True`` only when strict is off and
+    the branch was reset to upstream), and ``error`` (the rebase never
+    started).
+
+    ``pr_merged`` is the decisive test: the baseline commit's own PR already
+    landed, so main holds the squashed equivalent and replaying the chain can
+    only re-open the same files (run 52343353979).  It needs no pin inference
+    and no conflict resolution at all.
 
     A baseline pin NEWER than main's is NOT a fresh outcome: while the last
     main2main PR is unmerged the baseline always leads main, so the baseline
@@ -114,6 +156,13 @@ class RebaseResult:
     strict: bool = True
     detail: str = ""
     artifacts_dir: str = ""
+    # Observability for the "why did the 01:00 run die in 4 minutes" question:
+    # the PR state of the baseline commit, the vLLM checkout used for the pin
+    # comparison, and how many commits the pre-replay squash collapsed.
+    pr_state: str = ""
+    pr_detail: str = ""
+    vllm_path: str = ""
+    squashed_commits: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -200,6 +249,164 @@ def _pins_at_or_ahead(vllm_repo: Path, baseline_pin: str,
     if _is_ancestor(vllm_repo, main_pin, baseline_pin):
         return "behind", "the upstream pin is an ancestor of the baseline pin"
     return "inconclusive", "the pins are not comparable on vLLM main"
+
+
+def _repo_slug(ascend_path: Path) -> str:
+    """owner/name of the repository the baseline PRs are opened against."""
+    for name in ("UPSTREAM_REPO", "GITHUB_REPOSITORY", "MAIN2MAIN_REPO"):
+        value = (os.environ.get(name) or "").strip()
+        if value.count("/") == 1:
+            return value
+    remote = (_out(ascend_path, "config", "--get", "remote.upstream.url")
+              or _out(ascend_path, "config", "--get", "remote.origin.url"))
+    match = re.search(r"([\w.-]+/[\w.-]+?)(?:\.git)?/?$", remote or "")
+    return match.group(1) if match else _DEFAULT_REPO
+
+
+def _pr_state_for_commit(ascend_path: Path, sha: str) -> tuple[str, str]:
+    """Does the baseline commit's own PR already exist, and in what state?
+
+    Returns ``(state, detail)`` with state ``merged`` / ``closed`` /
+    ``open`` / ``unknown``.  This is the decisive "is there anything left to
+    replay" test: after a squash merge main holds the same content, but git
+    cannot see it, so replaying the chain conflicts commit after commit
+    (run 52343353979).  Any GitHub/gh failure degrades to ``unknown`` — a
+    rebase must never fail because the API was unreachable.
+    """
+    if not sha:
+        return "unknown", "no baseline sha"
+    if not _env_flag("MAIN2MAIN_BASELINE_PR_STATE", "1"):
+        return "unknown", "MAIN2MAIN_BASELINE_PR_STATE=0"
+    slug = _repo_slug(ascend_path)
+    try:
+        run = subprocess.run(
+            ["gh", "api", f"repos/{slug}/commits/{sha}/pulls"],
+            capture_output=True, text=True, encoding="utf-8",
+            errors="replace", timeout=60)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return "unknown", f"gh api unavailable: {exc}"
+    if run.returncode != 0:
+        return "unknown", ("gh api failed: "
+                           f"{(run.stderr or run.stdout or '').strip()[-200:]}")
+    try:
+        prs = json.loads(run.stdout or "[]")
+    except json.JSONDecodeError:
+        return "unknown", "gh api returned non-JSON"
+    if not isinstance(prs, list) or not prs:
+        return "unknown", f"no PR found for {sha[:12]}"
+    exact = [p for p in prs
+             if ((p.get("head") or {}).get("sha") or "") == sha]
+    pr = (exact or prs)[0]
+    number = pr.get("number")
+    state = (pr.get("state") or "").lower()
+    if pr.get("merged_at") or state == "merged":
+        return "merged", f"#{number} merged at {pr.get('merged_at') or '-'}"
+    if state == "closed":
+        return "closed", f"#{number} closed without merge"
+    if state == "open":
+        return "open", f"#{number} still open"
+    return "unknown", f"#{number} state={state or '-'}"
+
+
+def _resolve_vllm_path(ascend_path: Path, vllm_path: str | Path | None,
+                       workspace_dir: str | Path | None) -> Path | None:
+    """Locate the vLLM checkout used for the baseline/main pin comparison.
+
+    The workflow's ``Create working branch`` pre-step calls
+    ``rebase_baseline(workspace, upstream_sha=...)`` and never passes the
+    vLLM checkout, so the pin comparison was skipped there and the run
+    replayed a baseline whose pin main had already caught up with — the same
+    decision the flow takes 40 minutes later (run 365/366 both logged
+    ``identical pins — starting from upstream main`` *after* a replay that
+    had already resolved conflicts).  ``pr_maintenance`` passes
+    *workspace_dir* to keep its artifacts next to the PR tree and must never
+    be reset, so auto-detection is limited to callers that pass neither
+    (the daily pre-step).
+    """
+    if vllm_path:
+        return Path(vllm_path)
+    if workspace_dir is not None:
+        return None
+    gha_workspace = (os.environ.get("GITHUB_WORKSPACE") or "").strip()
+    candidates = [
+        (os.environ.get("MAIN2MAIN_VLLM_PATH") or "").strip(),
+        str(ascend_path / "vllm-upstream"),
+        str(ascend_path.parent / "vllm-upstream"),
+    ]
+    if gha_workspace:
+        candidates.append(str(Path(gha_workspace) / "vllm-upstream"))
+    for candidate in candidates:
+        if candidate and (Path(candidate) / ".git").exists():
+            return Path(candidate)
+    return None
+
+
+def _squash_for_single_replay(repo: Path, upstream: str, head: str) -> int:
+    """Collapse ``upstream..head`` into one commit so each file conflicts once.
+
+    A baseline that went through N review-feedback / CI-fix rounds carries N
+    commits editing the same handful of files; replaying them one by one
+    spends one adapter round per conflicting commit, and the round budget
+    (``MAIN2MAIN_BASELINE_REBASE_ROUNDS``, default 3) is consumed by the same
+    files (run 52343353979: commits 2/3/4 of 5).  Only the final tree matters
+    here, so the range is collapsed onto its merge base before the replay:
+    one conflicting commit, one resolution round.  A chain whose commits touch
+    disjoint files is left alone — it already spends at most one round per
+    file.  Returns the number of commits collapsed (0 when nothing was done).
+    """
+    if not _env_flag("MAIN2MAIN_BASELINE_SQUASH", "1"):
+        return 0
+    try:
+        count = int(_out(repo, "rev-list", "--count",
+                         f"{upstream}..{head}") or 0)
+    except ValueError:
+        return 0
+    if count <= 1:
+        return 0
+    # Only collapse when the commits overlap: disjoint commits (x.py then
+    # y.py) each conflict at most once already, and squashing them would
+    # merge independent adaptations into one round (regression covered by
+    # test_two_conflicting_baseline_commits_take_one_round_each).
+    touched: dict[str, int] = {}
+    for line in _out(repo, "log", "--format=", "--name-only",
+                     f"{upstream}..{head}").splitlines():
+        rel = line.strip()
+        if rel:
+            touched[rel] = touched.get(rel, 0) + 1
+    if not any(hits > 1 for hits in touched.values()):
+        return 0
+    merge_base = _out(repo, "merge-base", head, upstream)
+    tree = _out(repo, "rev-parse", f"{head}^{{tree}}")
+    if not merge_base or not tree:
+        return 0
+    name = (os.environ.get("MAIN2MAIN_GIT_NAME")
+            or _out(repo, "config", "--get", "user.name") or "main2main-bot")
+    email = (os.environ.get("MAIN2MAIN_GIT_EMAIL")
+             or _out(repo, "config", "--get", "user.email")
+             or "main2main@localhost")
+    message = (
+        f"main2main: squash {count} baseline commit(s) before replay\n\n"
+        f"The baseline carried {count} commits from sync / review-feedback / "
+        f"CI-fix rounds that edit the same files.  Replaying them one by one "
+        f"burns one adapter round per commit on the same conflicts; the tree "
+        f"is replayed as one commit instead.\n")
+    run = subprocess.run(
+        ["git", "-c", f"user.name={name}", "-c", f"user.email={email}",
+         "commit-tree", tree, "-p", merge_base, "-F", "-"],
+        cwd=str(repo), input=message, capture_output=True, text=True,
+        encoding="utf-8", errors="replace", timeout=120)
+    if run.returncode != 0:
+        ts_print("[baseline-rebase] squash skipped (commit-tree failed): "
+                 + (run.stderr or "").strip()[-300:])
+        return 0
+    squashed = (run.stdout or "").strip()
+    if not squashed:
+        return 0
+    if _git(repo, "reset", "--hard", squashed).returncode != 0:
+        return 0
+    ts_print(f"[baseline-rebase] squashed {count} baseline commit(s) into one "
+             f"replay commit {squashed[:12]} (each file conflicts once)")
+    return count
 
 
 def _rebase_in_progress(repo: Path) -> bool:
@@ -395,6 +602,7 @@ def rebase_baseline(
     strict: bool | None = None,
     allow_ai: bool | None = None,
     max_minutes: int | None = None,
+    squash: bool | None = None,
 ) -> RebaseResult:
     """Rebase the checked-out baseline onto *upstream_sha*.
 
@@ -433,6 +641,11 @@ def rebase_baseline(
 
     def finish() -> RebaseResult:
         result.resolved_pin, result.resolved_tag = _read_pin(repo)
+        ts_print(f"[baseline-rebase] summary: mode={result.mode} "
+                 f"ok={result.ok} fresh={result.use_fresh} "
+                 f"rounds={result.rounds} pr_state={result.pr_state or '-'} "
+                 f"pin_compare={'yes' if result.vllm_path else 'no'} "
+                 f"squashed={result.squashed_commits}")
         (base_dir / BASELINE_REBASE_RESULT_FILE).write_text(
             json.dumps(result.to_dict(), indent=2, ensure_ascii=False) + "\n",
             encoding="utf-8")
@@ -473,6 +686,40 @@ def rebase_baseline(
     result.baseline_pin, result.baseline_tag = _read_pin(repo)
     main_pin, _ = _read_pin(repo, upstream)
 
+    # 1. Did the baseline's own PR already land?  Decisive and cheap: no pin
+    # inference, no conflict resolution.  A merged PR means main carries the
+    # squashed equivalent, so a replay can only re-open the same files (run
+    # 52343353979 died that way before the flow even started).
+    pr_state, pr_detail = _pr_state_for_commit(repo, head)
+    result.pr_state, result.pr_detail = pr_state, pr_detail
+    if pr_state == "merged":
+        result.mode, result.use_fresh = "pr_merged", True
+        result.detail = (
+            f"baseline {head[:12]} belongs to {pr_detail}; upstream already "
+            f"carries the squashed equivalent — starting from upstream main")
+        ts_print("[baseline-rebase] " + result.detail
+                 + " — continuing in fresh mode")
+        return abort(fresh=True)
+    if pr_state == "closed":
+        ts_print(f"[baseline-rebase] WARNING: baseline {head[:12]} is "
+                 f"{pr_detail}; replaying it re-proposes a PR the "
+                 f"maintainers closed (set "
+                 f"MAIN2MAIN_BASELINE_CLOSED_PR_RESET=1 to start from main "
+                 f"instead)")
+        if _env_flag("MAIN2MAIN_BASELINE_CLOSED_PR_RESET", "0"):
+            result.mode, result.use_fresh = "pr_closed", True
+            result.detail = (f"baseline {head[:12]} belongs to {pr_detail} — "
+                             f"starting from upstream main")
+            ts_print("[baseline-rebase] " + result.detail
+                     + " — continuing in fresh mode")
+            return abort(fresh=True)
+    else:
+        ts_print(f"[baseline-rebase] baseline PR state: {pr_detail}")
+
+    # 2. Pin comparison.  The pre-step never passes the vLLM checkout, so
+    # detect it there (callers that pass workspace_dir are excluded).
+    vllm_repo = _resolve_vllm_path(repo, vllm_path, workspace_dir)
+    result.vllm_path = str(vllm_repo) if vllm_repo else ""
     # Upstream main already pins a vLLM commit at or ahead of the baseline's:
     # the incremental state adds nothing and replaying it re-opens a range main
     # already covers.  Start from main instead (user decision 2026-12-11).
@@ -482,9 +729,9 @@ def rebase_baseline(
     # main, so the noop shortcut masked main_ahead and the run inherited the
     # stacked duplicate adaptation layer instead of starting from main --
     # user decision 2026-12-15).
-    if vllm_path and _env_flag("MAIN2MAIN_BASELINE_MAIN_AHEAD", "1"):
+    if vllm_repo and _env_flag("MAIN2MAIN_BASELINE_MAIN_AHEAD", "1"):
         status, why = _pins_at_or_ahead(
-            Path(vllm_path), result.baseline_pin, main_pin)
+            vllm_repo, result.baseline_pin, main_pin)
         if status == "ahead":
             result.mode, result.use_fresh = "main_ahead", True
             result.detail = (
@@ -526,8 +773,16 @@ def rebase_baseline(
     # so it could not fire in CI, and had it fired it would have fresh-reset
     # on every pending-PR run — the run #323 shape, systematic.
     merge_base = _out(repo, "merge-base", head, upstream)
+    # Collapse review-feedback / CI-fix chains before the replay: one adapter
+    # round per *file* instead of one per commit (run 52343353979 spent all
+    # three rounds on commits 2/3/4 of the same three files).
+    if squash is not False:
+        result.squashed_commits = _squash_for_single_replay(repo, upstream,
+                                                           head)
     ts_print(f"[baseline-rebase] replaying baseline {head[:12]} onto "
-             f"upstream {upstream[:12]}")
+             f"upstream {upstream[:12]}"
+             + (f" (as {result.squashed_commits} squashed commit(s))"
+                if result.squashed_commits else ""))
     rb = _git(repo, "rebase", "--empty=drop", upstream)
     if rb.returncode == 0:
         return _finalise(repo, result, upstream, main_pin, finish, abort)

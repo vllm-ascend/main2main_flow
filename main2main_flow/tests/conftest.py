@@ -13,3 +13,16 @@ import pytest
 @pytest.fixture(autouse=True)
 def _disable_gate_style_review(monkeypatch):
     monkeypatch.setenv("MAIN2MAIN_STYLE_GATE", "0")
+
+
+@pytest.fixture(autouse=True)
+def _disable_baseline_pr_state_lookup(monkeypatch):
+    """Keep the rebase tests offline.
+
+    ``rebase_baseline`` asks GitHub whether the baseline commit's own PR
+    already landed (``_pr_state_for_commit``).  The tests build throwaway
+    repositories whose SHAs do not exist upstream, so the lookup would only
+    spend a ``gh api`` round-trip per rebase; the tests that exercise the
+    decision monkeypatch the helper directly.
+    """
+    monkeypatch.setenv("MAIN2MAIN_BASELINE_PR_STATE", "0")

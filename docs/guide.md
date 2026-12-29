@@ -139,6 +139,9 @@ SKIP_AI_ANALYSIS=true kickoff \
 | `MAIN2MAIN_GATE_CONFIRM_FULL` | 设为 `0` 跳过"减量修复轮转绿后必须全量确认"的全量轮（跳过即接受未重跑项未验证） | `1` |
 | `MAIN2MAIN_RELEASE_GATE` | 设为 `0` 跳过所有 release-lane 校验（pre-CI/gate 不使用 release worktree；worktree 本身仍会构建） | `1` |
 | `MAIN2MAIN_BASELINE_MAIN_AHEAD` | 设为 `0` 时，当 vllm-ascend main 的 vLLM pin 领先或等于 `main2main_baseline` 的 pin 也仍 replay baseline（默认 `1`：直接 reset 到 upstream main、从 main 的 pin 开始升级，`mode=main_ahead`，pin 相等也算领先；祖先判断在 vLLM 仓库里做，无法判定时回退 replay 并记录原因） | `1` |
+| `MAIN2MAIN_BASELINE_PR_STATE` | 设为 `0` 关闭「baseline 顶端提交所属 PR 已合入 → 直接 reset 到 upstream main」这一判据（默认 `1`：`gh api repos/<repo>/commits/<sha>/pulls` 查 merged/closed/open，`merged` 记 `mode=pr_merged` 并跳过 replay；任何 API 失败降级为 `unknown`，绝不让 rebase 因 GitHub 不可达而失败） | `1` |
+| `MAIN2MAIN_BASELINE_CLOSED_PR_RESET` | 设为 `1` 时，baseline 顶端提交所属 PR 被 closed（未合入）也 reset 到 upstream main；默认只告警并照常 replay | `0` |
+| `MAIN2MAIN_BASELINE_SQUASH` | 设为 `0` 关闭 replay 前的提交收敛：baseline 上若有同一文件被多个提交反复修改（review feedback / CI fix 轮次），先合成一笔再 replay，保证每个文件只解一次冲突（默认 `1`） | `1` |
 | `MAIN2MAIN_RELEASE_UT_BASELINE` | 设为 `0` 关闭 `release_ut_baseline.json` allowlist——release-lane UT 失败将阻塞 push | `1` |
 | `MAIN2MAIN_RELEASE_TEST_CASES` | 空白分隔的 e2e node 列表，覆盖 gate 的 release-tag smoke 测试集（默认取 `test_policy.json` 的 `release_smoke` 键；设为空则整体禁用 smoke） | policy |
 | `MAIN2MAIN_EXTENDED_E2E` | 设为 `0` 把 gate 主 e2e 退回旧版 23 例回归集（默认 `1` 跑 32 例扩展集 + own-diff 分诊，见 Step 3c+） | `1` |
@@ -177,6 +180,16 @@ SKIP_AI_ANALYSIS=true kickoff \
 ---
 
 ## 各步骤详解
+
+### Step 0 — baseline rebase（`Create working branch` 前置步）
+
+每日运行先把 fork 的 `main2main_baseline` 重放到当天 upstream main（`scripts/utils/baseline_rebase.py`），再从这个分支开始适配。replay 前按固定顺序做三个判定，每条都在日志里写明结论：
+
+1. **baseline 顶端提交的 PR 是否已合入**（`_pr_state_for_commit`）：`gh api repos/<repo>/commits/<sha>/pulls` 返回 `merged` 时，main 已持有同一内容的 squash 提交，但 git 看不到祖先关系，逐笔重放会把 PR 里 review-feedback 改过的同一批文件再冲突一遍。此时直接 reset 到 upstream main（`mode=pr_merged`），不 replay、不烧 adapter 轮次。`closed` 只告警（`MAIN2MAIN_BASELINE_CLOSED_PR_RESET=1` 才 reset），`open`/API 失败继续走 replay。run 52343353979（12/28）就是反例：5 个提交里 4 个反复改同一批 GDN 文件，3 轮预算在第 4 个提交前耗尽，作业在 `Create working branch` 退出，flow 一步没跑、0 PR。
+2. **vLLM pin 比对**（`_pins_at_or_ahead`）：main 的 pin 领先或等于 baseline 的 pin 时直接 reset 到 main（`mode=main_ahead`，pin 相等也算领先）。前置步不传 `vllm_path`，所以函数会自动探测 `<workspace>/vllm-upstream`；`pr_maintenance` 传 `workspace_dir`（PR 树不能 reset），因此被排除在自动探测之外。
+3. **提交收敛**（`_squash_for_single_replay`）：baseline 上若有同一文件被多个提交反复修改（review feedback / CI fix 轮次），先把 `upstream..head` 合成一笔再 replay，保证每个文件只解一次冲突；提交之间文件不相交时不收敛（本来就一文件一轮）。
+
+`RebaseResult` 新增 `pr_state`/`pr_detail`/`vllm_path`/`squashed_commits` 四个字段（写进 `prestep-result.json`），并固定打印一行 `[baseline-rebase] summary: mode=… ok=… fresh=… rounds=… pr_state=… pin_compare=yes/no squashed=N`，以后「为什么 4 分钟就失败」看这一行即可。
 
 ### Step 1 — `initialize`
 
@@ -402,7 +415,7 @@ release-lane 失败的价值：vllm-ascend PR CI 的 mypy/cpu-ut 只跑 main pin
 
 **失败分诊**先在同一份代码上重跑一次普通失败套件。若回溯中的文件都在本次改动之外，记录为 `inherited` 并写入 `quality_gate/gate_e2e_inherited.json`。其余失败进入 adapter 修复，默认最多 3 轮（`MAIN2MAIN_EXTENDED_FIX_ROUNDS`），总预算默认 360 分钟（`MAIN2MAIN_EXTENDED_MAX_MIN`）。失败集合不变时提前止损。修复改变代码后，先复查静态检查，再复验失败套件和各步骤暂时保留的套件。
 
-**导入错误的分诊例外**：pytest exit 4 的套件默认不进修复轮，但日志里出现 `No module named 'vllm…'` 或 `cannot import name … from 'vllm…'` 时例外——上游挪动/改名模块时，坏掉的 import 写在我们自己的文件里（例如 `vllm_ascend/patch/platform/patch_example_connector.py`），adapter 本来就能改。这类套件记 `import_blocked`：进 adapter 修复轮、不参与 `inherited` 判定、修好后正常复验；仍红按普通失败阻塞，且**永不被容忍**（`tolerated` 不收导入阻塞）。只有非 vllm 的三方模块缺失（`torchcodec`、`numpy`…）仍按 exit 4 处理。run 51818474811：上游 `a29e776c` 把 `ec_connector/example_connector.py` 挪到 `ec_connector/example/connector.py`，28 套 e2e 全部 collection error，旧规则判 `inherited` 并永久移出修复轮 → 整个 run 不发 PR，只能等人手补。
+**导入错误的分诊例外**：pytest exit 4 的套件默认不进修复轮，但日志里出现 `No module named '<我们自己的根>…'` 或 `cannot import name … from '<我们自己的根>…'` 时例外——模块挪动/改名时，坏掉的 import 写在我们自己的文件里（例如 `vllm_ascend/patch/platform/patch_example_connector.py`），adapter 本来就能改。识别范围是 `vllm`、`vllm_ascend`、`tools`、`tests`、`examples` 五个根、且必须带至少一个点（裸 `No module named 'vllm'` 是环境坏了，不是可适配的 import）。这类套件记 `import_blocked`：进 adapter 修复轮、不参与 `inherited` 判定、修好后正常复验；仍红按普通失败阻塞，且**永不被容忍**（`tolerated` 不收导入阻塞）。非以上根的三方模块缺失（`torchcodec`、`numpy`…）仍按 exit 4 处理。run 51818474811：上游 `a29e776c` 把 `ec_connector/example_connector.py` 挪到 `ec_connector/example/connector.py`，28 套 e2e 全部 collection error，旧规则判 `inherited` 并永久移出修复轮 → 整个 run 不发 PR。run 51880470548：`two_card/test_disaggregated_encoder.py` 收集期报 `No module named 'tools.send_mm_request'` 并以 **exit 2**（不是 4）退出，旧规则既不认 exit 2 也不认仓库内模块，gate 记成 `invalid test run or incomplete summary` → `error` → 0 PR；现在 exit 2 与 exit 4 同表处理，只有带上述根名的 import 才例外。
 
 **最终判定**使用同一个上限 N，合并计算复验后仍失败的套件和新增失败套件。普通失败数在 1 到 N 之间时，门禁记录 `tolerated`，在 `quality_gate/gate_e2e_result.json` 和 PR 描述中列出失败项。超限、导入错误、待复验结果缺失或修复后未完成复验都阻止创建 PR。`inherited` 只表示失败归因，本身不豁免失败。release smoke 独立判定。`MAIN2MAIN_EXTENDED_E2E=0` 启用旧版回归流程，最终回归仍要求通过。
 
