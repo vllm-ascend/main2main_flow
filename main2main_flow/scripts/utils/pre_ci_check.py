@@ -26,6 +26,7 @@ import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from itertools import product
 from pathlib import Path
 
 from main2main_flow.scripts.utils.security_shapes import check_security_shapes
@@ -750,11 +751,11 @@ def _check_mypy(repo: Path, vllm_path: str | Path | None = None,
     """Run mypy with the same core command and environment as vllm-ascend's CI.
 
     Mirrors the CI pre-commit job's "Run mypy" step: for each python version
-    in ``3.10/3.11/3.12`` (the matrix CI runs), runs::
+    in ``3.10/3.11/3.12`` (the matrix CI runs), run separately per root::
 
         PYTHONPATH=<vllm_path> mypy --follow-imports skip --check-untyped-defs \\
             --python-version <X.Y> --exclude _cann_ops_custom/ \\
-            vllm_ascend examples tests
+            <vllm_ascend | changed examples | changed tests>
 
     ``PYTHONPATH=<vllm_path>`` points mypy at vllm source (CI uses
     ``./vllm-empty`` at verified commit). ``--exclude _cann_ops_custom/``
@@ -889,14 +890,7 @@ def _check_mypy(repo: Path, vllm_path: str | Path | None = None,
                  f"{env['MYPY_CACHE_DIR']}")
         return env, True
 
-    # Adapter-edited tests/examples files are type-checked individually:
-    # full-repo tests/ mypy fails on mock-pattern noise in THIS runner's
-    # environment (~336 errors on the cann runner; CI's lint image is
-    # clean), but checking only vllm_ascend let adapter-edited
-    # tests/e2e/conftest.py ship a type error that PR CI mypy caught
-    # (PR #14135).  Diff against the adaptation base so both committed
-    # step changes and uncommitted gate-fix edits are covered.  ``targets``
-    # overrides the set entirely (gate-only full tests/examples audit).
+    # Include committed step changes and uncommitted gate-fix edits (PR #14135).
     if targets is None:
         changed_extra = _changed_test_py_files(repo)
         if changed_extra:
@@ -923,14 +917,25 @@ def _check_mypy(repo: Path, vllm_path: str | Path | None = None,
     if missing_targets:
         ts_print(f"[pre_ci] mypy: dropping {len(missing_targets)} missing "
                  f"target(s): {', '.join(missing_targets)}")
-    check_targets = existing_targets
-    if not check_targets:
+    if not existing_targets:
         ts_print("\n[pre_ci] mypy: OK (no existing targets to check)")
         return {"violations": [], "detail": "mypy: no existing targets to check",
                 "harness_error": False}
 
+    # Match tools/mypy.sh: --follow-imports skip still resolves modules
+    # passed as explicit targets in the same invocation. Keep the separate
+    # import audit and focused repair passes on their caller-supplied targets.
+    if targets is None:
+        by_root: dict[str, list[str]] = {"vllm_ascend": [], "examples": [], "tests": []}
+        for target in existing_targets:
+            by_root[target.partition("/")[0]].append(target)
+        target_groups = [(root, group) for root, group in by_root.items() if group]
+    else:
+        target_groups = [("", existing_targets)]
+
     all_violations: list[str] = []
     all_output: list[str] = []
+    unparsed_failures: list[str] = []
     any_failed = False
     failed_units: list[str] = []
     matched: list[str] = []
@@ -976,16 +981,17 @@ def _check_mypy(repo: Path, vllm_path: str | Path | None = None,
     guard_ignored_total = 0
     numpy_noise_total = 0
     for tree_kind, tree_label, tree_env, py_vers, incremental_ok in trees:
-        for py_ver in py_vers:
+        for py_ver, (root, unit_targets) in product(py_vers, target_groups):
+            unit = f"{tree_label}/{py_ver}" + (f"/{root}" if root else "")
             ts_print(f"[pre_ci] === mypy [{tree_label}] --python-version "
                      f"{py_ver} output begin ===")
+            if root:
+                ts_print(f"[pre_ci] mypy [{unit}]: checking {root}")
             cmd = [*mypy_cmd, "--follow-imports", "skip",
                    "--check-untyped-defs", "--python-version", py_ver,
                    "--exclude", "_cann_ops_custom/"]
             if not incremental_ok:
                 cmd.append("--no-incremental")
-            unit = f"{tree_label}/{py_ver}"
-            unit_targets = list(check_targets)
             r = subprocess.run(
                 [*cmd, *unit_targets],
                 cwd=str(repo), capture_output=True, text=True, env=tree_env,
@@ -1077,6 +1083,11 @@ def _check_mypy(repo: Path, vllm_path: str | Path | None = None,
                     hit = True
             else:
                 hit = r.returncode != 0
+                # An ignored diagnostic in one root must not turn a crash
+                # without a file:line diagnostic in another root green.
+                if (len(target_groups) > 1 and hit and not guard_ignored_here and not numpy_noise_here
+                        and not any(_MYPY_ISSUE_RE.match(ln.strip()) for ln in output.splitlines())):
+                    unparsed_failures.append(f"[{unit}] mypy exited {r.returncode}: {output.strip()[-2000:]}")
             if hit:
                 any_failed = True
                 failed_units.append(unit)
@@ -1164,6 +1175,7 @@ def _check_mypy(repo: Path, vllm_path: str | Path | None = None,
                      f"error(s) and {numpy_noise_total} numpy stub syntax "
                      f"error(s) ignored")
     if all_violations:
+        all_violations.extend(unparsed_failures)
         ts_print(f"\n[pre_ci] mypy: {len(all_violations)} unique issue(s):")
         for v in all_violations[:20]:
             ts_print(f"  {v}")
@@ -1173,7 +1185,7 @@ def _check_mypy(repo: Path, vllm_path: str | Path | None = None,
                 "detail": f"{len(all_violations)} mypy issue(s) "
                           f"({', '.join(failed_units)}){env_note}",
                 "harness_error": False}
-    if ignored or env_ignored or extra_ignored:
+    if not unparsed_failures and (ignored or env_ignored or extra_ignored):
         if ignored:
             ts_print(f"\n[pre_ci] mypy: ignoring {ignored} pre-existing "
                      f"baseline issue(s)")
@@ -1195,7 +1207,7 @@ def _check_mypy(repo: Path, vllm_path: str | Path | None = None,
         note = (f"; unrecoverable mypy fatal (can't read file: "
                 f"{', '.join(sorted(missing_paths))})")
     ts_print("\n[pre_ci] mypy: FAILED but no parseable error lines" + note)
-    return {"violations": ["\n".join(all_output)[-2000:]],
+    return {"violations": unparsed_failures or ["\n".join(all_output)[-2000:]],
             "detail": "mypy failed but no parseable errors "
                       f"({', '.join(failed_units)}){note}",
             "harness_error": harness_error}

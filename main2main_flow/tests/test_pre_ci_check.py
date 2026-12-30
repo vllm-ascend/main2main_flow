@@ -592,6 +592,54 @@ def test_check_mypy_fresh_cache_disables_incremental(
         assert "MYPY_CACHE_DIR" not in env
 
 
+def test_check_mypy_separates_ci_roots_on_both_trees(monkeypatch, tmp_path):
+    repo, vllm = _mypy_repo(tmp_path)
+    release = tmp_path / "vllm-release"
+    _init_repo(release)
+    for name in ("examples/demo.py", "tests/a.py", "tests/b.py", "tests/untouched.py"):
+        path = repo / name
+        path.parent.mkdir(exist_ok=True)
+        path.write_text("x = 1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "examples", "tests"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-qm", "fixtures"], cwd=repo, check=True)
+    for name in ("examples/demo.py", "tests/a.py", "tests/b.py"):
+        (repo / name).write_text("x = 2\n", encoding="utf-8")
+
+    prod_error = "vllm_ascend/code.py:1: error: Bad assignment  [assignment]"
+    test_error = "tests/b.py:1: error: Bad call  [call-arg]"
+    calls = _install_fake_mypy(monkeypatch, [
+        (prod_error, 1), ("", 0), (test_error, 1),
+        ("", 0), ("", 0), (test_error, 1),
+    ])
+    result = pre_ci_check._check_mypy(
+        repo, vllm, release, fresh_cache=True, python_versions=("3.11",))
+
+    assert [cmd[cmd.index("--no-incremental") + 1:] for cmd, _ in calls] == [
+        ["vllm_ascend"], ["examples/demo.py"], ["tests/a.py", "tests/b.py"],
+    ] * 2
+    assert [cmd[cmd.index("--python-version") + 1] for cmd, _ in calls] == [
+        "3.11", "3.11", "3.11", "3.10", "3.10", "3.10"]
+    assert result["violations"] == [prod_error, test_error]
+    assert "main/3.11" in result["detail"]
+    assert "release(vllm-release)/3.10" in result["detail"]
+
+
+def test_check_mypy_ignored_error_cannot_hide_another_root_crashing(monkeypatch, tmp_path):
+    repo, vllm = _mypy_repo(tmp_path)
+    (repo / "tests").mkdir()
+    (repo / "tests/a.py").write_text("x = 1\n", encoding="utf-8")
+    monkeypatch.setattr(pre_ci_check, "_changed_test_py_files", lambda _: ["tests/a.py"])
+    noise = ('vllm_ascend/code.py:1: error: Skipping analyzing "acl": '
+             'module is installed, but missing library stubs or py.typed marker  [import-untyped]')
+    fatal = "mypy: error: Cannot read mypy.ini"
+    error = "vllm_ascend/code.py:1: error: Bad assignment  [assignment]"
+    _install_fake_mypy(monkeypatch, [(noise, 1), (fatal, 2), (error, 1), (fatal, 2)])
+    for expected in ([], [error]):
+        result = pre_ci_check._check_mypy(repo, vllm, fresh_cache=True, python_versions=("3.10",))
+        assert result["violations"][:-1] == expected
+        assert fatal in result["violations"][-1]
+
+
 def test_check_mypy_persistent_cache_is_per_tree(
         monkeypatch, tmp_path: Path) -> None:
     repo, vllm = _mypy_repo(tmp_path)
